@@ -338,6 +338,7 @@ celerybeat.pid
 
 # Environments
 .venv
+.semantica-venv
 env/
 venv/
 ENV/

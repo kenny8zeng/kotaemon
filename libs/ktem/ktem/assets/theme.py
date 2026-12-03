@@ -149,6 +149,17 @@ class Kotaemon(Soft):
     Public version: https://huggingface.co/spaces/lone17/kotaemon
     """
 
+    #: Font stacks for deployments that must not fetch webfonts from Google Fonts.
+    OFFLINE_FONT_STACK = ("ui-sans-serif", "system-ui", "sans-serif")
+    OFFLINE_FONT_MONO_STACK = ("ui-monospace", "monospace")
+
+    @classmethod
+    def with_offline_fonts(cls, **kwargs) -> "Kotaemon":
+        """Theme whose fonts resolve locally, so first paint never waits on a CDN"""
+        kwargs.setdefault("font", cls.OFFLINE_FONT_STACK)
+        kwargs.setdefault("font_mono", cls.OFFLINE_FONT_MONO_STACK)
+        return cls(**kwargs)
+
     def __init__(
         self,
         *,
@@ -158,16 +169,12 @@ class Kotaemon(Soft):
         spacing_size: sizes.Size | str = sizes.spacing_md,
         radius_size: sizes.Size | str = sizes.radius_md,
         text_size: sizes.Size | str = sizes.text_md,
-        font: fonts.Font
-        | str
-        | Iterable[fonts.Font | str] = (
+        font: fonts.Font | str | Iterable[fonts.Font | str] = (
             fonts.GoogleFont("Quicksand"),
             "ui-sans-serif",
             "sans-serif",
         ),
-        font_mono: fonts.Font
-        | str
-        | Iterable[fonts.Font | str] = (
+        font_mono: fonts.Font | str | Iterable[fonts.Font | str] = (
             fonts.GoogleFont("IBM Plex Mono"),
             "ui-monospace",
             "monospace",

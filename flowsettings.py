@@ -96,6 +96,12 @@ KH_DOCSTORE = {
     "path": str(KH_USER_DATA_DIR / "docstore"),
 }
 KH_VECTORSTORE = {
+    # Grove P2a r2b "core swap" example: uncomment the two lines below to give
+    # standard File Collections Semantica storage in place (Qdrant vectors +
+    # FalkorDB GroveChunk mirror, collection name stays index_{id}). Default
+    # stays Chroma; the Semantica Collection index type is unaffected either way.
+    # "__type__": "ktem.index.file.semantica.vectorstore.SemanticaVectorStore",
+    # "url": KH_SEMANTICA_QDRANT_URL,
     # "__type__": "kotaemon.storages.LanceDBVectorStore",
     "__type__": "kotaemon.storages.ChromaVectorStore",
     # "__type__": "kotaemon.storages.MilvusVectorStore",
@@ -353,10 +359,47 @@ SETTINGS_REASONING = {
     },
 }
 
+# Semantica instance (graph store) REST endpoint, see
+# libs/ktem/ktem/index/file/semantica/
+KH_SEMANTICA_URL = config("KH_SEMANTICA_URL", default="http://127.0.0.1:8000")
+
+# FalkorDB graph leg of the Semantica index type (P2a r2a): the chunk-node
+# graph store target. Defaults to a FalkorDB on the local host (stock image
+# port 6379); point KH_SEMANTICA_GRAPH_HOST/PORT at another instance when the
+# graph store runs elsewhere.
+KH_SEMANTICA_GRAPH_HOST = config("KH_SEMANTICA_GRAPH_HOST", default="127.0.0.1")
+KH_SEMANTICA_GRAPH_PORT = config("KH_SEMANTICA_GRAPH_PORT", default=6379, cast=int)
+
+# Qdrant target of the SemanticaVectorStore "core swap" (P2a r2b): standard
+# File Collections store their vectors here when KH_VECTORSTORE points at
+# ktem.index.file.semantica.vectorstore.SemanticaVectorStore.
+KH_SEMANTICA_QDRANT_URL = config(
+    "KH_SEMANTICA_QDRANT_URL", default="http://127.0.0.1:6333"
+)
+
+# Reranker backend of the Semantica index type: "onnx" (default, local fp32
+# artifact), "torch" (local CrossEncoder), or "api" (customer
+# OpenAI-compatible /rerank endpoint, KH_GROVE_RERANK_* below). "api" degrades
+# to the local onnx reranker with a warning when the call fails or the
+# KH_GROVE_RERANK_* settings are empty.
+KH_SEMANTICA_RERANKER_BACKEND = config("KH_SEMANTICA_RERANKER_BACKEND", default="onnx")
+
+# Grove embedding/rerank provider overrides (see README.grove.md). Empty by
+# default: the vector leg stays on the local bge-small-zh model and the rerank
+# API stays unused. KH_GROVE_EMBEDDING_PROVIDER="api" switches the vector leg
+# to an OpenAI-compatible /v1/embeddings endpoint (dimension auto-detected).
+KH_GROVE_EMBEDDING_PROVIDER = config("KH_GROVE_EMBEDDING_PROVIDER", default="local")
+KH_GROVE_EMBEDDING_API_BASE = config("KH_GROVE_EMBEDDING_API_BASE", default="")
+KH_GROVE_EMBEDDING_API_KEY = config("KH_GROVE_EMBEDDING_API_KEY", default="")
+KH_GROVE_EMBEDDING_MODEL = config("KH_GROVE_EMBEDDING_MODEL", default="")
+KH_GROVE_RERANK_API_BASE = config("KH_GROVE_RERANK_API_BASE", default="")
+KH_GROVE_RERANK_API_KEY = config("KH_GROVE_RERANK_API_KEY", default="")
+KH_GROVE_RERANK_MODEL = config("KH_GROVE_RERANK_MODEL", default="")
+
 USE_GLOBAL_GRAPHRAG = config("USE_GLOBAL_GRAPHRAG", default=True, cast=bool)
 USE_NANO_GRAPHRAG = config("USE_NANO_GRAPHRAG", default=False, cast=bool)
-USE_LIGHTRAG = config("USE_LIGHTRAG", default=True, cast=bool)
-USE_MS_GRAPHRAG = config("USE_MS_GRAPHRAG", default=True, cast=bool)
+USE_LIGHTRAG = config("USE_LIGHTRAG", default=False, cast=bool)
+USE_MS_GRAPHRAG = config("USE_MS_GRAPHRAG", default=False, cast=bool)
 
 GRAPHRAG_INDEX_TYPES = []
 
@@ -367,9 +410,12 @@ if USE_NANO_GRAPHRAG:
 if USE_LIGHTRAG:
     GRAPHRAG_INDEX_TYPES.append("ktem.index.file.graph.LightRAGIndex")
 
+SEMANTICA_INDEX_TYPES = ["ktem.index.file.semantica.SemanticaFileIndex"]
+
 KH_INDEX_TYPES = [
     "ktem.index.file.FileIndex",
     *GRAPHRAG_INDEX_TYPES,
+    *SEMANTICA_INDEX_TYPES,
 ]
 
 GRAPHRAG_INDICES = [
@@ -388,6 +434,20 @@ GRAPHRAG_INDICES = [
     for graph_type in GRAPHRAG_INDEX_TYPES
 ]
 
+SEMANTICA_INDICES = [
+    {
+        "name": "Semantica Collection",
+        "config": {
+            "supported_file_types": (
+                ".png, .jpeg, .jpg, .tiff, .tif, .pdf, .xls, .xlsx, .doc, .docx, "
+                ".pptx, .csv, .html, .mhtml, .txt, .md, .zip"
+            ),
+            "private": True,
+        },
+        "index_type": "ktem.index.file.semantica.SemanticaFileIndex",
+    }
+]
+
 KH_INDICES = [
     {
         "name": "File Collection",
@@ -401,4 +461,5 @@ KH_INDICES = [
         "index_type": "ktem.index.file.FileIndex",
     },
     *GRAPHRAG_INDICES,
+    *SEMANTICA_INDICES,
 ]

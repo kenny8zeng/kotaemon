@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from typing import Optional
@@ -9,6 +10,7 @@ from ktem.assets import PDFJS_PREBUILT_DIR, KotaemonTheme
 from ktem.components import reasonings
 from ktem.exceptions import HookAlreadyDeclared, HookNotDeclared
 from ktem.index import IndexManager
+from ktem.offline_assets import OFFLINE_ASSETS, VENDOR_DIR
 from ktem.settings import BaseSettingGroup, SettingGroup, SettingReasoningGroup
 from theflow.settings import settings
 from theflow.utils.modules import import_dotted_string
@@ -42,7 +44,10 @@ class BaseApp:
         self.app_name = getattr(settings, "KH_APP_NAME", "Kotaemon")
         self.app_version = getattr(settings, "KH_APP_VERSION", "")
         self.f_user_management = getattr(settings, "KH_FEATURE_USER_MANAGEMENT", False)
-        self._theme = KotaemonTheme()
+        if OFFLINE_ASSETS:
+            self._theme = KotaemonTheme.with_offline_fonts()
+        else:
+            self._theme = KotaemonTheme()
 
         dir_assets = Path(__file__).parent / "assets"
         with (dir_assets / "css" / "main.css").open() as fi:
@@ -172,7 +177,19 @@ class BaseApp:
     def _on_app_created(self):
         """Called when the app is created"""
 
-    def make(self):
+    @staticmethod
+    def _vendor_url(*parts: str) -> str:
+        """Gradio `/file=` URL of a bundled vendor asset (served via allowed_paths)"""
+        path = VENDOR_DIR.joinpath(*parts)
+        try:
+            # prefer the form the launcher adds to allowed_paths, it survives reloads
+            path_str = path.relative_to(Path.cwd()).as_posix()
+        except ValueError:
+            path_str = path.as_posix()
+        return f"{BASE_PATH}/file={path_str}"
+
+    def _cdn_external_js(self) -> str:
+        """Front-end libraries from public CDNs (pre-localization behaviour)"""
         markmap_js = """
         <script>
             window.markmap = {
@@ -183,7 +200,7 @@ class BaseApp:
             };
         </script>
         """
-        external_js = (
+        return (
             "<script type='module' "
             "src='https://cdn.skypack.dev/pdfjs-viewer-element'>"
             "</script>"
@@ -194,6 +211,66 @@ class BaseApp:
             "<script src='https://cdn.jsdelivr.net/npm/minisearch@7.1.1/dist/umd/index.min.js'></script>"  # noqa
             "</script>"
             "<link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/tributejs/5.1.3/tribute.css'/>"  # noqa
+        )
+
+    def _offline_external_js(self) -> str:
+        """Front-end libraries from `assets/vendor`, no public CDN involved"""
+        markmap_base_js = [
+            {"type": "script", "data": {"src": self._vendor_url("markmap", name)}}
+            for name in (
+                "d3.min.js",
+                "markmap-lib.js",
+                "markmap-view.js",
+                "markmap-toolbar.js",
+            )
+        ]
+        markmap_base_css = [
+            {
+                "type": "stylesheet",
+                "data": {"href": self._vendor_url("markmap", "markmap-toolbar.css")},
+            }
+        ]
+        # markmap resolves plugin assets (katex, hljs) through this provider, so it
+        # must answer with local paths instead of probing jsdelivr/unpkg.
+        markmap_provider = {
+            "d3@7.8.5": self._vendor_url("markmap", "d3.min.js"),
+            "markmap-lib@0.16.1": self._vendor_url("markmap", "markmap-lib.js"),
+            "markmap-view@0.16.0": self._vendor_url("markmap", "markmap-view.js"),
+            "markmap-toolbar@0.16.0": self._vendor_url("markmap", "markmap-toolbar.js"),
+        }
+        markmap_js = (
+            "<script>"
+            "window.markmap = {autoLoader: {"
+            "toolbar: true,"
+            f"baseJs: {json.dumps(markmap_base_js)},"
+            f"baseCss: {json.dumps(markmap_base_css)},"
+            f"provider: function(path) {{ return ({json.dumps(markmap_provider)})[path]"
+            " || path; },"
+            "}};"
+            "</script>"
+        )
+        return (
+            "<script type='module' src='"
+            f"{self._vendor_url('pdfjs-viewer-element', 'pdfjs-viewer-element.js')}"  # noqa
+            "'></script>"
+            "<script src='"
+            f"{self._vendor_url('tribute', 'tribute.min.js')}"  # noqa
+            "'></script>"
+            f"{markmap_js}"
+            "<script src='"
+            f"{self._vendor_url('markmap', 'markmap-autoloader.js')}"  # noqa
+            "'></script>"
+            "<script src='"
+            f"{self._vendor_url('minisearch', 'minisearch.umd.js')}"  # noqa
+            "'></script>"
+            "<link rel='stylesheet' href='"
+            f"{self._vendor_url('tribute', 'tribute.css')}"  # noqa
+            "'/>"
+        )
+
+    def make(self):
+        external_js = (
+            self._offline_external_js() if OFFLINE_ASSETS else self._cdn_external_js()
         )
 
         with gr.Blocks(
