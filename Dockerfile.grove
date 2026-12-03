@@ -65,6 +65,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python /app/.venv/bin/python --torch-backend cpu \
         -r /tmp/requirements.cpu.txt
 
+# Make the project interpreter the default one: `python scripts/...` inside the
+# container must be the kotaemon stack, not the bare system python of the base
+# image (which has none of the packages). The sidecar venv is deliberately left
+# off PATH — syspath.py injects it explicitly, and putting it first would shadow
+# the main env's pins (pydantic).
+ENV PATH="/app/.venv/bin:$PATH"
+
 # Sidecar venv: semantica needs pydantic>=2.13.4, kotaemon forbids >2.10.6.
 # falkordb is a semantica optional extra (not installed with the base package),
 # qdrant-client / faiss-cpu back the vector legs. Same CPython minor as the main

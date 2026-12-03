@@ -98,11 +98,24 @@ QUERIES = [
 
 
 def find_chinese_md_docs(roots: list[Path], limit: int) -> list[Path]:
-    """Deterministically pick up to ``limit`` Chinese markdown docs."""
+    """Deterministically pick up to ``limit`` Chinese markdown docs.
+
+    Candidates are deduplicated by resolved path and sorted, so one directory
+    reached through two spellings yields one candidate per file.
+    """
     candidates: list[Path] = []
     for root in roots:
         if root.is_dir():
-            candidates.extend(sorted(root.rglob("*.md")))
+            candidates.extend(root.rglob("*.md"))
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in sorted(candidates):
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(path)
+    candidates = unique
     selected: list[Path] = []
     for path in candidates:
         try:
@@ -182,7 +195,6 @@ def main() -> int:
     parser.add_argument(
         "--corpus",
         action="append",
-        default=[REPO_ROOT / "scripts" / "sample_docs"],
         type=Path,
         help="corpus root(s) of Chinese markdown docs "
         "(default: the bundled scripts/sample_docs)",
@@ -190,6 +202,10 @@ def main() -> int:
     parser.add_argument("--num-files", type=int, default=3)
     parser.add_argument("--top-k", type=int, default=5)
     args = parser.parse_args()
+    # argparse appends to a non-empty default, so a default list would scan the
+    # bundled corpus a second time whenever the user also passes it.
+    if not args.corpus:
+        args.corpus = [REPO_ROOT / "scripts" / "sample_docs"]
 
     import shutil
 

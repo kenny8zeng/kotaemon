@@ -221,7 +221,6 @@ def main() -> int:
     parser.add_argument(
         "--corpus",
         action="append",
-        default=[DEFAULT_CORPUS],
         type=Path,
         help="corpus root(s) of Chinese markdown docs "
         "(default: the bundled scripts/sample_docs)",
@@ -241,6 +240,10 @@ def main() -> int:
         "(e.g. ml128-p12-th6; th0 = torch default threads)",
     )
     args = parser.parse_args()
+    # argparse appends to a non-empty default, so a default list would scan the
+    # bundled corpus a second time whenever the user also passes it.
+    if not args.corpus:
+        args.corpus = [DEFAULT_CORPUS]
     matrix = parse_matrix(args.matrix)
 
     from ktem.index.file.semantica import SemanticaFileIndex

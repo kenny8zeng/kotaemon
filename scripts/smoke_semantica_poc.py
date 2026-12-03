@@ -15,6 +15,8 @@ Usage (from the kotaemon repo root, repeatable):
 Notes:
     - ``--corpus`` defaults to the bundled sample corpus (scripts/sample_docs,
       self-authored demo documents); pass it once per extra corpus root.
+      Candidate files are deduplicated by resolved path, so naming the same
+      directory twice (relative + absolute) cannot index a file twice.
     - Uses index id 9901 in the app's sqlite (ktem_app_data) and reindexes on
       every run; the corpus is only read.
     - The retriever is obtained via its real ``get_pipeline`` classmethod; the
@@ -70,6 +72,9 @@ import nltk  # noqa: E402
 
 nltk.download = lambda *args, **kwargs: True  # type: ignore[method-assign]
 
+#: Default corpus root (self-authored demo documents bundled with the repo).
+SAMPLE_CORPUS = REPO_ROOT / "scripts" / "sample_docs"
+
 SMOKE_INDEX_ID = 9901
 SMOKE_INDEX_NAME = "Semantica Smoke"
 
@@ -85,11 +90,26 @@ QUERIES = [
 
 
 def find_chinese_md_docs(roots: list[Path], limit: int) -> list[Path]:
-    """Deterministically pick up to ``limit`` Chinese markdown docs."""
+    """Deterministically pick up to ``limit`` Chinese markdown docs.
+
+    Candidates are deduplicated by resolved path and sorted: one directory
+    reached through two spellings (relative on the command line, absolute from
+    the default) must yield one candidate per file, otherwise the same document
+    is indexed twice under the same basename.
+    """
     candidates: list[Path] = []
     for root in roots:
         if root.is_dir():
-            candidates.extend(sorted(root.rglob("*.md")))
+            candidates.extend(root.rglob("*.md"))
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in sorted(candidates):
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(path)
+    candidates = unique
     selected: list[Path] = []
     for path in candidates:
         try:
@@ -104,12 +124,18 @@ def find_chinese_md_docs(roots: list[Path], limit: int) -> list[Path]:
     return selected
 
 
+def _failure_reason(err: str | None) -> str:
+    """Per-file failure text, made readable when the exception message is empty."""
+    if err:
+        return err
+    return "<exception with no message, see the pipeline traceback above>"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--corpus",
         action="append",
-        default=[REPO_ROOT / "scripts" / "sample_docs"],
         type=Path,
         help="corpus root(s) of Chinese markdown docs "
         "(default: the bundled scripts/sample_docs)",
@@ -117,6 +143,10 @@ def main() -> int:
     parser.add_argument("--num-files", type=int, default=12)
     parser.add_argument("--top-k", type=int, default=5)
     args = parser.parse_args()
+    # argparse appends to a non-empty default, so a default list would scan the
+    # bundled corpus a second time whenever the user also passes it.
+    if not args.corpus:
+        args.corpus = [SAMPLE_CORPUS]
 
     from ktem.index.file.semantica import SemanticaFileIndex
     from ktem.index.file.semantica.pipelines import (
@@ -223,16 +253,25 @@ def main() -> int:
             print("   ", message.text)
     index_seconds = time.perf_counter() - t0
 
+    # ``errors`` carries the exception text per file (None on success). Count by
+    # position, not by truthiness: a bare ``AssertionError`` stringifies to "",
+    # so a truthy count reported "success=0 errors=0" and hid the cause.
     n_success = sum(1 for fid in file_ids if fid)
-    n_errors = sum(1 for err in errors if err)
+    failures = [
+        (path, err) for path, fid, err in zip(files, file_ids, errors) if not fid
+    ]
     print(
         f"[4] indexing done in {index_seconds:.1f}s: "
-        f"success={n_success} errors={n_errors}"
+        f"success={n_success} errors={len(failures)}"
     )
-    assert n_success == len(
-        files
-    ), f"need all {len(files)} files indexed, got {n_success}"
-    assert n_errors == 0, f"unexpected indexing errors: {errors}"
+    for path, err in failures:
+        print(f"    ! not indexed: {path}\n      reason: {_failure_reason(err)}")
+    failure_detail = "; ".join(
+        f"{path.name}: {_failure_reason(err)}" for path, err in failures
+    )
+    assert not failures, (
+        f"need all {len(files)} files indexed, got {n_success}; " + failure_detail
+    )
 
     # vector leg + docstore leg recorded in the Index table
     from sqlalchemy import select
