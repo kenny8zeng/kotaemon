@@ -57,10 +57,15 @@ KH_ZIP_INPUT_DIR = KH_APP_DATA_DIR / "zip_cache_dir_in"
 KH_ZIP_INPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # HF models can be big, let's store them in the app data directory so that it's easier
-# for users to manage their storage.
+# for users to manage their storage. An explicit HF_HOME from the environment
+# (e.g. `docker run -e HF_HOME=/mnt/models`) wins, so a deployment can mount its
+# own model cache instead of using the one baked into the image; HF_HUB_CACHE
+# follows it unless it is set explicitly too.
 # ref: https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache
-os.environ["HF_HOME"] = str(KH_APP_DATA_DIR / "huggingface")
-os.environ["HF_HUB_CACHE"] = str(KH_APP_DATA_DIR / "huggingface")
+os.environ["HF_HOME"] = os.environ.get("HF_HOME") or str(
+    KH_APP_DATA_DIR / "huggingface"
+)
+os.environ["HF_HUB_CACHE"] = os.environ.get("HF_HUB_CACHE") or os.environ["HF_HOME"]
 
 # doc directory
 KH_DOC_DIR = this_dir / "docs"

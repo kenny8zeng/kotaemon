@@ -812,7 +812,13 @@ class IndexDocumentPipeline(BaseFileIndexIndexing):
     ) -> Generator[
         Document, None, tuple[list[str | None], list[str | None], list[Document]]
     ]:
-        """Return a list of indexed file ids, and a list of errors"""
+        """Return a list of indexed file ids, and a list of errors
+
+        ``errors`` is positional with ``file_ids``: ``None`` on success, the
+        exception text otherwise. Empty error messages are made readable
+        (``str(e) or repr(e)``): a bare ``AssertionError`` stringifies to "",
+        which made a failed file indistinguishable from an indexed one.
+        """
         if not isinstance(file_paths, list):
             file_paths = [file_paths]
 
@@ -851,14 +857,15 @@ class IndexDocumentPipeline(BaseFileIndexIndexing):
                 )
             except Exception as e:
                 logger.exception(e)
+                error_message = str(e) or repr(e)
                 file_ids.append(None)
-                errors.append(str(e))
+                errors.append(error_message)
                 yield Document(
                     content={
                         "file_path": file_path,
                         "file_name": file_name,
                         "status": "failed",
-                        "message": str(e),
+                        "message": error_message,
                     },
                     channel="index",
                 )

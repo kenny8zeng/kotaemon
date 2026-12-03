@@ -1,15 +1,22 @@
 """Readiness self-check for the Grove container image.
 
-Runs four checks in order, prints one line per check and exits non-zero with a
-clear reason when any enabled check fails. Used both as the image HEALTHCHECK
-and by CI / operators to tell "degraded but up" from "actually broken":
+Prints one line per check and exits non-zero with a clear reason when any
+enabled check fails. Used both as the image HEALTHCHECK and by CI / operators to
+tell "degraded but up" from "actually broken":
 
-1. sidecar import — ``semantica`` and ``falkordb`` import through the same
-   sys.path hook the app uses (``libs/ktem/ktem/index/file/semantica/syspath.py``),
-   so a sidecar venv/Python mismatch fails here instead of at first query.
-2. FalkorDB — RESP connect + PING on ``KH_SEMANTICA_GRAPH_HOST/PORT``.
-3. Qdrant — HTTP GET ``KH_SEMANTICA_QDRANT_URL/healthz``.
-4. app — HTTP GET on ``GRADIO_SERVER_NAME/PORT``, expecting 200.
+1. sidecar import — ``semantica``, ``falkordb`` and ``faiss`` import through the
+   same sys.path hook the app uses
+   (``libs/ktem/ktem/index/file/semantica/syspath.py``), so a sidecar venv/Python
+   mismatch fails here instead of at first query.
+2. embedding model — the configured embedder answers a probe with the dimension
+   the faiss index expects. This is the index-correctness red line: without a
+   real model semantica silently indexes hash vectors.
+3. reranker (informational) — which retrieval-quality tier is active
+   (api / onnx / torch / degraded). A degraded reranker is reported but does not
+   fail the check: retrieval still works, ranked by vector score.
+4. FalkorDB — RESP connect + PING on ``KH_SEMANTICA_GRAPH_HOST/PORT``.
+5. Qdrant — HTTP GET ``KH_SEMANTICA_QDRANT_URL/healthz``.
+6. app — HTTP GET on ``GRADIO_SERVER_NAME/PORT``, expecting 200.
 
 The external services are optional at *startup* (Grove degrades: graph leg
 skipped, swap-in vector store unavailable) but they are not optional for a
@@ -32,40 +39,92 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYSPATH_SOURCE = REPO_ROOT / "libs/ktem/ktem/index/file/semantica/syspath.py"
+RERANKER_ASSETS_SOURCE = (
+    REPO_ROOT / "libs/ktem/ktem/index/file/semantica/reranker_assets.py"
+)
 
 QDRANT_HEALTH_PATH = "/healthz"
 
 
-def _sidecar_syspath_module():
-    """Load the sidecar sys.path hook without importing the ktem package."""
-    spec = importlib.util.spec_from_file_location(
-        "grove_sidecar_syspath", SYSPATH_SOURCE
-    )
+def _load_module(name: str, source: Path):
+    """Import one module by path, bypassing the (slow) ktem package import."""
+    spec = importlib.util.spec_from_file_location(name, source)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load sidecar hook at {SYSPATH_SOURCE}")
+        raise RuntimeError(f"cannot load {source}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
+def _sidecar_syspath_module():
+    """Load the sidecar sys.path hook without importing the ktem package."""
+    return _load_module("grove_sidecar_syspath", SYSPATH_SOURCE)
+
+
 def check_sidecar() -> str:
-    """Import semantica + falkordb from the sidecar venv."""
+    """Import semantica + falkordb + faiss from the sidecar venv."""
     module = _sidecar_syspath_module()
     if not module.ensure_semantica_importable():
         raise RuntimeError(
             "sidecar site-packages not found "
             f"(KH_SEMANTICA_SIDECAR={os.environ.get('KH_SEMANTICA_SIDECAR', '')!r})"
         )
+    import faiss  # noqa: F401  imported from the sidecar venv
     import falkordb  # noqa: F401  imported from the sidecar venv
     import semantica
 
     semantica_version = importlib.metadata.version("semantica")
     falkordb_version = importlib.metadata.version("falkordb")
+    faiss_version = importlib.metadata.version("faiss-cpu")
     site_packages = module.semantica_sidecar_site_packages()
     return (
         f"semantica {semantica_version} (imported {semantica.__file__}), "
-        f"falkordb {falkordb_version}, site-packages {site_packages}"
+        f"falkordb {falkordb_version}, faiss {faiss_version}, "
+        f"site-packages {site_packages}"
     )
+
+
+def check_embedding() -> str:
+    """Probe the configured embedder; it must answer with the expected dimension.
+
+    Reuses the adapter's own guard (``_build_embedder`` + ``verify_embedder``) so
+    the healthcheck and the indexing path can never disagree about what a usable
+    embedding model is. It imports the ``ktem`` package (~100s), hence the
+    ``--check-embedding`` opt-in below rather than a default check: HEALTHCHECK
+    runs every 30s with a 15s timeout. The image runs it at build time instead,
+    which is what proves the baked model cache works offline.
+    """
+    sys.path.insert(0, str(REPO_ROOT))
+    os.chdir(REPO_ROOT)  # theflow resolves flowsettings.py from the cwd
+    from ktem.index.file.semantica.pipelines import (
+        _build_embedder,
+        grove_embedding_provider,
+        verify_embedder,
+    )
+
+    embedder, dimension = _build_embedder()
+    verify_embedder(embedder, dimension)
+    model = getattr(embedder, "model_name", type(embedder).__name__)
+    return (
+        f"provider {grove_embedding_provider()} emits {dimension}-dim vectors ({model})"
+    )
+
+
+def check_reranker() -> str:
+    """Report the active reranker tier (informational, never fails)."""
+    module = _load_module("grove_reranker_assets", RERANKER_ASSETS_SOURCE)
+    backend = (os.environ.get("KH_SEMANTICA_RERANKER_BACKEND") or "").strip()
+    api_configured = all(
+        (os.environ.get(name) or "").strip()
+        for name in (
+            "KH_GROVE_RERANK_API_BASE",
+            "KH_GROVE_RERANK_API_KEY",
+            "KH_GROVE_RERANK_MODEL",
+        )
+    )
+    state, detail = module.reranker_state(backend.lower(), api_configured)
+    label = "degraded, vector order kept" if state == "degraded" else f"{state} tier"
+    return f"{label}: {detail}"
 
 
 def check_falkordb(host: str, port: int, timeout: float) -> str:
@@ -128,6 +187,16 @@ def run_check(name: str, func, *args) -> bool:
     return True
 
 
+def report_check(name: str, func, *args) -> None:
+    """Print one informational check; its outcome never fails the healthcheck."""
+    try:
+        detail = func(*args)
+    except Exception as exc:  # noqa: BLE001  reported, but not a failure
+        print(f"[info] {name}: {type(exc).__name__}: {exc}")
+        return
+    print(f"[info] {name}: {detail}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Readiness self-check for the Grove image."
@@ -140,7 +209,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--skip-sidecar",
         action="store_true",
-        help="skip the semantica/falkordb import check",
+        help="skip the semantica/falkordb/faiss import check",
+    )
+    parser.add_argument(
+        "--check-embedding",
+        action="store_true",
+        help="also probe the embedding model (imports ktem, ~100s; used at "
+        "image build time and by operators, never by HEALTHCHECK)",
+    )
+    parser.add_argument(
+        "--skip-reranker",
+        action="store_true",
+        help="skip the informational reranker tier report",
     )
     parser.add_argument(
         "--skip-app",
@@ -179,6 +259,12 @@ def main(argv: list[str] | None = None) -> int:
     passed = True
     if not args.skip_sidecar:
         passed &= run_check("sidecar import", check_sidecar)
+    if args.check_embedding:
+        passed &= run_check("embedding model", check_embedding)
+    if not args.skip_reranker:
+        # Informational only: a degraded reranker keeps retrieval working
+        # (vector order), so it must never turn the container unhealthy.
+        report_check("reranker", check_reranker)
     if not args.skip_external:
         passed &= run_check(
             "falkordb", check_falkordb, args.graph_host, args.graph_port, args.timeout

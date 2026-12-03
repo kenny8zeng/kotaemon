@@ -90,8 +90,12 @@ RUN mkdir -p /app/ktem_app_data /app/.cache/huggingface && \
 
 # Runtime defaults — every value can be overridden with `docker run -e`.
 # KH_GROVE_OFFLINE_ASSETS: serve the vendored front-end libs/fonts, no CDN.
-# HF_HOME: mountable model cache. Note flowsettings.py points HF_HOME at
-# KH_APP_DATA_DIR/huggingface, which is symlinked to this directory above.
+# HF_HOME: the mountable model cache. `flowsettings.py` derives HF_HUB_CACHE from
+# it (to KH_APP_DATA_DIR/huggingface, which the symlink above turns into this
+# path), so `-e HF_HOME=/host/models` is all it takes to use a different cache.
+# The prefetch steps below pass HF_HUB_CACHE explicitly for the same reason: when
+# flowsettings is not imported, huggingface_hub would otherwise default to
+# $HF_HOME/hub and the model would land where the app never looks.
 ENV KH_GROVE_OFFLINE_ASSETS=true \
     KH_SEMANTICA_SIDECAR=/app/.semantica-venv \
     KH_SEMANTICA_GRAPH_HOST=127.0.0.1 \
@@ -101,9 +105,41 @@ ENV KH_GROVE_OFFLINE_ASSETS=true \
     GRADIO_SERVER_NAME=0.0.0.0 \
     GRADIO_SERVER_PORT=7860
 
-# Build-time proof that the two environments resolve as intended.
+# Local embedding model (BAAI/bge-small-zh-v1.5, ~92MB) baked into the model
+# cache so indexing works out of the box and offline: embedding is a hard
+# dependency, and the adapter refuses semantica's hash-vector fallback, so a
+# container without the model fails indexing loudly instead of building a
+# garbage index.
+#
+# HF_ENDPOINT is a build arg because direct huggingface.co access is blocked in
+# this environment (P0 evidence; scripts/eval_grove_corpus.py already defaults
+# to the same mirror). Point it at huggingface.co, an internal mirror or a local
+# proxy as your network requires; pass "" for the library default.
+#
+# To use a different cache, mount models over /app/.cache/huggingface or pass
+# `-e HF_HUB_CACHE=...` at run time; this prefetch only fills the default one.
+ARG HF_ENDPOINT=https://hf-mirror.com
+ENV HF_ENDPOINT=${HF_ENDPOINT}
+# HF_HUB_DISABLE_XET keeps the download on plain HTTPS for this step only: the
+# xet chunk cache stores a second full copy of the weights in the same cache.
+RUN HF_HUB_CACHE=/app/.cache/huggingface HF_HUB_DISABLE_XET=1 \
+    /app/.venv/bin/python /app/scripts/prefetch_grove_embedding_model.py
+
+# From here on the image must never reach the Hub: the embedding model is
+# baked in, and an offline deployment has the same setting. Override at run
+# time with `-e HF_HUB_OFFLINE=0` to allow downloads again.
+ENV HF_HUB_OFFLINE=1
+
+# Build-time proof that the baked model loads with the Hub disabled and emits
+# the 512-dim vectors the faiss index is configured for.
+RUN HF_HUB_CACHE=/app/.cache/huggingface \
+    /app/.venv/bin/python /app/scripts/prefetch_grove_embedding_model.py --verify
+
+# Build-time proof that the two environments resolve as intended, and that the
+# baked embedding model answers offline (HF_HUB_OFFLINE=1 is already in the env
+# above, so this fails the build if the prefetch did not land in HF_HOME).
 RUN /app/.venv/bin/python /app/scripts/grove_healthcheck.py \
-    --skip-external --skip-app
+    --skip-external --skip-app --check-embedding
 
 EXPOSE 7860
 

@@ -50,6 +50,13 @@ from .api_models import (
     rerank_api_config,
 )
 from .logging import log_event, new_request_id
+from .reranker_assets import (
+    SEMANTICA_RERANKER_MODEL,
+    SEMANTICA_RERANKER_ONNX_FILENAME,
+    hf_snapshot_dir,
+    onnx_artifact_path,
+    reranker_state,
+)
 from .syspath import ensure_semantica_importable
 
 # Make the sidecar venv importable as soon as this index type is loaded. Cheap
@@ -65,6 +72,16 @@ logger = logging.getLogger(__name__)
 SEMANTICA_EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
 SEMANTICA_EMBEDDING_DIM = 512
 
+#: Text of the one-shot embedder probe run before any chunk is indexed or any
+#: query is scored. Its content is irrelevant; it only proves that a real model
+#: answers, with the dimension the faiss index is configured for.
+EMBEDDING_PROBE_TEXT = "Grove embedding probe"
+
+
+class GroveEmbeddingError(RuntimeError):
+    """The vector leg has no usable embedding model (random vectors blocked)."""
+
+
 #: Safety net against L2-heavy candidates when filtering by file_id after search.
 SEARCH_CANDIDATE_MULTIPLIER = 10
 SEARCH_CANDIDATE_MIN = 50
@@ -77,21 +94,22 @@ SEARCH_CANDIDATE_MAX = 200
 #: torch threads showed no win. The p50<=1s gate is only met by the ONNX Runtime
 #: fp32 backend (same ranking as torch, ~1.8x faster) with pool 16. int8 dynamic
 #: quantization was tried and rejected: 3.9x faster but hit@1 0.667 < 0.70.
-SEMANTICA_RERANKER_MODEL = "BAAI/bge-reranker-base"
+#: The model name and ONNX filename live in reranker_assets.py because the
+#: healthcheck needs them without importing this module.
 SEMANTICA_RERANKER_MAX_LENGTH = 256
 RERANK_POOL_SIZE = 16
 SEMANTICA_RERANK_NUM_THREADS = 0
 
 #: Reranker backend default (overridable with KH_SEMANTICA_RERANKER_BACKEND):
 #:     "onnx"  fp32 ONNX export of the local weights via ONNX Runtime (already a
-#:             dependency of the app venv via fastembed), falls back with a
-#:             warning to the sentence-transformers CrossEncoder when absent.
-#:             Export the artifact with scripts/export_semantica_reranker_onnx.py.
+#:             dependency of the app venv via fastembed).
 #:     "torch" the local sentence-transformers CrossEncoder directly.
 #:     "api"   the customer OpenAI-compatible /rerank endpoint (KH_GROVE_RERANK_*
-#:             settings), degrading to "onnx" with a warning on failure/timeout.
+#:             settings).
+#: Unlike the embedding model, the reranker is a soft dependency: when no local
+#: weights and no API are configured, reranking is skipped with a warning and a
+#: ``rerank.degraded`` event, and retrieval keeps the vector order.
 SEMANTICA_RERANKER_BACKEND = "onnx"
-SEMANTICA_RERANKER_ONNX_FILENAME = "bge-reranker-base-fp32.onnx"
 
 #: FalkorDB graph leg (P2a r2a). MERGE discipline (P2a probe d): FalkorDB
 #: CREATE duplicates nodes on re-import and delete_node succeeds silently on
@@ -128,6 +146,9 @@ _semantica_lock = threading.RLock()
 # process-wide cache: store_path -> loaded VectorStore (embeds its EmbeddingGenerator).
 # Without it every call would reload the sentence-transformers model (~8s).
 _semantica_stores: dict[str, Any] = {}
+# store paths whose embedder passed the probe in this process, so the index and
+# retrieval entry points verify once instead of once per file / per query.
+_semantica_verified_stores: set[str] = set()
 # process-wide cache: (model name, max_length, backend) -> loaded reranker
 # (model load ~10s). max_length is part of the key because it is fixed at
 # construction. The api backend has no max_length, so it caches under 0.
@@ -179,6 +200,61 @@ def semantica_store_dir(collection_name: str) -> str:
     return f"{base}--{provider}-{suffix}"
 
 
+def _embedding_error(reason: str) -> GroveEmbeddingError:
+    """Guard error naming the blocked fallback and the settings to check."""
+    return GroveEmbeddingError(
+        "embedding 模型不可用，已阻断随机向量兜底；请检查模型缓存 / HF_HOME / "
+        f"API 配置 (provider={grove_embedding_provider()}, {reason})"
+    )
+
+
+def _embedding_fallback_reason(embedder: Any) -> Optional[str]:
+    """Why ``embedder`` would emit non-semantic vectors, or None when healthy.
+
+    semantica's ``TextEmbedder`` reports the model that is actually active via
+    ``get_method()``: it returns "fallback" once the sentence-transformers
+    load failed, and the embedder then produces SHA-256 hash vectors instead of
+    semantic ones. Embedders without that method (the API adapter) are judged by
+    the probe vector alone.
+    """
+    get_method = getattr(embedder, "get_text_method", None)
+    if not callable(get_method):
+        return None
+    try:
+        method = str(get_method() or "")
+    except Exception as exc:  # noqa: BLE001 - unreadable state is not proof
+        return f"active embedding method is unreadable: {exc!r}"
+    if method.lower() in ("", "fallback"):
+        return f"active embedding method is {method or 'unknown'!r}"
+    return None
+
+
+def verify_embedder(embedder: Any, dimension: int) -> int:
+    """Probe ``embedder`` once and refuse anything but real model vectors.
+
+    semantica degrades silently in two places: the text embedder switches to
+    hash vectors when the model cannot be loaded, and ``VectorStore.embed``
+    substitutes random vectors when the embedder raises. Either way the index
+    builds and the UI stays green while retrieval returns noise — the failure
+    only shows up as a faiss dimension assert when the two dimensions happen to
+    differ. Grove therefore probes before indexing or querying: a fallback
+    method flag, a probe that raises, or a probe vector of the wrong length for
+    the faiss index is a hard error. Returns ``dimension`` for chaining.
+    """
+    reason = _embedding_fallback_reason(embedder)
+    if reason is None:
+        try:
+            probe = embedder.generate_embeddings(EMBEDDING_PROBE_TEXT)
+        except Exception as exc:  # noqa: BLE001 - any failure means no model
+            raise _embedding_error(f"probe embedding failed: {exc!r}") from exc
+        got = len(probe) if hasattr(probe, "__len__") else 0
+        if got != dimension:
+            reason = f"probe embedding is {got}-dim but the index is {dimension}-dim"
+    if reason is not None:
+        raise _embedding_error(reason)
+    return dimension
+
+
 def _build_embedder():
     """Embedder + output dimension for the configured embedding provider.
 
@@ -186,13 +262,28 @@ def _build_embedder():
     (512-dim, backward compatible). "api" is the configured OpenAI-compatible
     /embeddings endpoint; its dimension is read from one probe response because
     it is not part of the model name.
+
+    Neither provider is trusted here: semantica reports a failed model load only
+    through its active method, so every embedder that is going to emit vectors
+    must pass :func:`verify_embedder` first — done by
+    :func:`_verified_vector_store`, which the indexing and retrieval legs use.
     """
     provider = grove_embedding_provider()
     if provider == "local":
         from semantica.embeddings import EmbeddingGenerator
 
-        generator = EmbeddingGenerator()
-        generator.set_text_model("sentence_transformers", SEMANTICA_EMBEDDING_MODEL)
+        # Configured through the constructor, not set_text_model(): the default
+        # constructor first tries FastEmbed's bge-small-en-v1.5, which costs
+        # ~39s of download retries in an offline container before the
+        # sentence-transformers model is even attempted.
+        generator = EmbeddingGenerator(
+            config={
+                "text": {
+                    "method": "sentence_transformers",
+                    "model_name": SEMANTICA_EMBEDDING_MODEL,
+                }
+            }
+        )
         return generator, SEMANTICA_EMBEDDING_DIM
     if provider == "api":
         config = embedding_api_config()
@@ -217,13 +308,12 @@ def _persisted_embedding_dimension(store_path: str) -> Optional[int]:
 
 
 def _require_embedder_success(vector_store: Any) -> None:
-    """Make an API-backed store raise instead of embedding garbage.
+    """Make the store raise instead of substituting random vectors.
 
     ``VectorStore.embed``/``embed_batch`` catch any embedder exception and
-    substitute random vectors (with a warning). That is survivable for a local
-    model that is merely slow, but for the API leg it would park a silent
-    random-vector index behind a transient network failure, so the exception is
-    re-raised instead.
+    substitute random vectors (with a warning), for either provider. Grove must
+    never index or rank against vectors that carry no semantics, so the store
+    calls the embedder directly and lets the exception through.
     """
     embedder = vector_store.embedder
 
@@ -281,10 +371,31 @@ def _get_vector_store(store_path: str):
         if stored_dimension == dimension:
             vector_store.load(store_path)
         vector_store.embedder = embedder
-        if grove_embedding_provider() == "api":
-            _require_embedder_success(vector_store)
+        _require_embedder_success(vector_store)
 
         _semantica_stores[store_path] = vector_store
+        return vector_store
+
+
+def _verified_vector_store(store_path: str):
+    """Vector store whose embedder is proven to emit real model vectors.
+
+    Both embedding legs go through this:
+    ``SemanticaIndexPipeline.handle_chunks_vectorstore`` before a chunk is
+    embedded and ``SemanticaRetrievalPipeline.run`` before a query is scored,
+    so neither can reach a fallback embedder. The probe runs once per store per
+    process (first use, right after the store and its embedder were built) and
+    is remembered in ``_semantica_verified_stores``.
+
+    Deletion deliberately does not come through here: removing vectors by id
+    never embeds, and a missing model cache must not make stored files
+    undeletable.
+    """
+    with _semantica_lock:
+        vector_store = _get_vector_store(store_path)
+        if store_path not in _semantica_verified_stores:
+            verify_embedder(vector_store.embedder, vector_store.dimension)
+            _semantica_verified_stores.add(store_path)
         return vector_store
 
 
@@ -395,18 +506,7 @@ def _reranker_model_path(model_name: str) -> str:
     redirects HF_HOME into the app data dir) and only fall back to the model
     id (which triggers a download) when no local snapshot exists.
     """
-    cache_dir = os.environ.get("HF_HUB_CACHE") or str(
-        Path(flowsettings.KH_APP_DATA_DIR) / "huggingface"
-    )
-    candidates = [Path(cache_dir), Path(cache_dir) / "hub"]
-    model_dir_name = f"models--{model_name.replace('/', '--')}"
-    for base in candidates:
-        snapshots = base / model_dir_name / "snapshots"
-        if snapshots.is_dir():
-            for snapshot in sorted(snapshots.iterdir()):
-                if (snapshot / "config.json").exists():
-                    return str(snapshot)
-    return model_name
+    return hf_snapshot_dir(model_name) or model_name
 
 
 def _reranker_onnx_model_path() -> Optional[str]:
@@ -415,12 +515,23 @@ def _reranker_onnx_model_path() -> Optional[str]:
     Lives under the app data dir (never in git); produced by
     scripts/export_semantica_reranker_onnx.py from the same local HF snapshot.
     """
-    path = (
-        Path(flowsettings.KH_APP_DATA_DIR)
-        / "semantica_reranker"
-        / SEMANTICA_RERANKER_ONNX_FILENAME
-    )
+    path = onnx_artifact_path()
     return str(path) if path.is_file() else None
+
+
+def reranker_status() -> tuple[str, str]:
+    """Active reranker tier (``api``/``onnx``/``torch``/``degraded``) + detail.
+
+    Pure path and settings inspection, no model load: also used by
+    ``scripts/grove_healthcheck.py`` to report the retrieval-quality tier.
+    """
+    api_configured = False
+    try:
+        rerank_api_config()
+        api_configured = True
+    except GroveApiError:
+        api_configured = False
+    return reranker_state(semantica_reranker_backend(), api_configured)
 
 
 class _OnnxReranker:
@@ -476,6 +587,16 @@ class _OnnxReranker:
         return [float(score) for score in scores]
 
 
+class _RerankerUnavailable(RuntimeError):
+    """No usable reranker: local weights missing and no API endpoint.
+
+    Soft failure on purpose. The reranker only re-orders the candidates the
+    vector leg already recalled, so falling back to the vector order keeps
+    every answer reachable, while the embedding model (which decides what is in
+    the index at all) fails hard — see ``GroveEmbeddingError``.
+    """
+
+
 def _get_reranker(
     max_length: int = SEMANTICA_RERANKER_MAX_LENGTH, backend: Optional[str] = None
 ):
@@ -483,15 +604,17 @@ def _get_reranker(
 
     Cache key is (model, max_length, backend): truncation length is a
     constructor argument, so sweeping it (P2b r4) needs one instance per
-    length. The onnx backend falls back to the torch CrossEncoder when the
-    exported artifact is missing (fresh deployments keep working, just slower).
-    ``backend`` overrides the configured backend; the rerank fallback path uses
-    it to reach the local model after an API failure.
+    length.
+
+    Raises:
+        _RerankerUnavailable: no local weights and no configured API, i.e. the
+            deployment runs the embedding-only tier. Detected from paths and
+            settings *before* loading, so a missing model fails in
+            milliseconds instead of after a HF head-request timeout. A load
+            that still fails afterwards raises the same error.
     """
     backend = backend or semantica_reranker_backend()
-    if backend == "api":
-        return _get_api_reranker()
-    if backend not in ("onnx", "torch"):
+    if backend not in ("api", "onnx", "torch"):
         logger.warning(
             "unknown KH_SEMANTICA_RERANKER_BACKEND %r (expected onnx, torch or "
             "api); using %s",
@@ -499,14 +622,19 @@ def _get_reranker(
             SEMANTICA_RERANKER_BACKEND,
         )
         backend = SEMANTICA_RERANKER_BACKEND
+    state, detail = reranker_status()
+    if state == "degraded":
+        raise _RerankerUnavailable(detail)
+    if backend == "api":
+        return _get_api_reranker()
     onnx_model_path = None
     if backend == "onnx":
         onnx_model_path = _reranker_onnx_model_path()
         if onnx_model_path is None:
-            logger.warning(
-                "SEMANTICA_RERANKER_BACKEND=onnx but %s not found; falling back "
-                "to the torch CrossEncoder (run scripts/"
-                "export_semantica_reranker_onnx.py to restore the fast path)",
+            logger.info(
+                "SEMANTICA_RERANKER_BACKEND=onnx but %s not found; using the "
+                "torch CrossEncoder (run scripts/export_semantica_reranker_"
+                "onnx.py to switch to the faster backend)",
                 SEMANTICA_RERANKER_ONNX_FILENAME,
             )
             backend = "torch"
@@ -517,43 +645,45 @@ def _get_reranker(
         if cached is not None:
             return cached
 
-        if backend == "onnx":
-            reranker = _OnnxReranker(
-                onnx_model_path,
-                _reranker_model_path(SEMANTICA_RERANKER_MODEL),
-                max_length,
-            )
-            _rerankers[key] = reranker
-            return reranker
+        try:
+            if backend == "onnx":
+                reranker = _OnnxReranker(
+                    onnx_model_path,
+                    _reranker_model_path(SEMANTICA_RERANKER_MODEL),
+                    max_length,
+                )
+            else:
+                import torch
+                from sentence_transformers import CrossEncoder
 
-        import torch
-        from sentence_transformers import CrossEncoder
-
-        if SEMANTICA_RERANK_NUM_THREADS > 0:
-            torch.set_num_threads(SEMANTICA_RERANK_NUM_THREADS)
-        model_path = _reranker_model_path(SEMANTICA_RERANKER_MODEL)
-        reranker = CrossEncoder(
-            model_path,
-            max_length=max_length,
-            device="cpu",
-        )
+                if SEMANTICA_RERANK_NUM_THREADS > 0:
+                    torch.set_num_threads(SEMANTICA_RERANK_NUM_THREADS)
+                reranker = CrossEncoder(
+                    _reranker_model_path(SEMANTICA_RERANKER_MODEL),
+                    max_length=max_length,
+                    device="cpu",
+                )
+        except Exception as exc:  # noqa: BLE001 - a broken model is a soft loss
+            raise _RerankerUnavailable(
+                f"loading the {backend} reranker failed: {exc!r}"
+            ) from exc
         _rerankers[key] = reranker
         return reranker
 
 
 def _get_api_reranker():
-    """Configured OpenAI-compatible reranker, or the local onnx one.
+    """Configured OpenAI-compatible reranker, or the local one.
 
-    A missing KH_GROVE_RERANK_* setting degrades to the local backend with a
-    warning (the task contract: API backend failures warn and fall back, they
-    never break retrieval).
+    A missing KH_GROVE_RERANK_* setting degrades to the local backend (the task
+    contract: API backend failures warn and fall back, they never break
+    retrieval), and so does a missing local model.
     """
     try:
         config = rerank_api_config()
     except GroveApiError as exc:
         logger.warning(
             "KH_SEMANTICA_RERANKER_BACKEND=api but the rerank API is not "
-            "configured (%s); falling back to the local onnx reranker",
+            "configured (%s); falling back to the local reranker",
             exc,
         )
         return _get_reranker(backend="onnx")
@@ -580,25 +710,40 @@ def rerank_documents(
 
     Only the first ``pool_size`` documents are scored (CPU budget ~1s); the
     rest are kept after them in their original order. Scores are replaced by
-    the reranker relevance (0..1). With KH_SEMANTICA_RERANKER_BACKEND=api a
-    failing/timing-out API call warns and re-scores with the local onnx model.
+    the reranker relevance (0..1).
+
+    Degradation, never exceptions: with KH_SEMANTICA_RERANKER_BACKEND=api a
+    failing/timing-out API call warns and re-scores with the local model, and a
+    deployment with no reranker at all keeps the incoming (vector) order and
+    emits one ``rerank.degraded`` event with a warning naming both ways to
+    restore reranking.
     """
     if not documents:
         return documents
     pool = list(documents[:pool_size])
     rest = documents[pool_size:]
     pairs = [(query, doc.text or "") for doc in pool]
-    reranker = _get_reranker(max_length)
     try:
-        scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
-    except GroveApiError as exc:
+        reranker = _get_reranker(max_length)
+        try:
+            scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
+        except GroveApiError as exc:
+            logger.warning(
+                "rerank API call failed (%s); falling back to the local "
+                "reranker for this query",
+                exc,
+            )
+            reranker = _get_reranker(max_length, backend="onnx")
+            scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
+    except _RerankerUnavailable as exc:
         logger.warning(
-            "rerank API call failed (%s); falling back to the local onnx "
-            "reranker for this query",
+            "no local reranker and no rerank API: retrieval keeps the vector "
+            "order (%s). Mount a model cache or configure "
+            "KH_GROVE_RERANK_API_BASE/_API_KEY/_MODEL to restore reranking",
             exc,
         )
-        reranker = _get_reranker(max_length, backend="onnx")
-        scores = reranker.predict(pairs, batch_size=16, show_progress_bar=False)
+        log_event("rerank.degraded", level=logging.WARNING, reason=str(exc))
+        return documents
     for doc, score in zip(pool, scores):
         doc.score = float(score)
         doc.metadata["reranked_by"] = getattr(
@@ -750,7 +895,7 @@ class SemanticaIndexPipeline(IndexPipeline):
         ]
 
         with _semantica_lock:
-            vector_store = _get_vector_store(self.semantica_store_path)
+            vector_store = _verified_vector_store(self.semantica_store_path)
             vector_ids = vector_store.add_documents(
                 texts, metadata=metadata, parallel=False
             )
@@ -892,7 +1037,10 @@ class SemanticaIndexingPipeline(IndexDocumentPipeline):
             collection=self.collection_name,
             files=len(paths),
             indexed=len(ok_ids),
-            failed=len([e for e in errors if e]),
+            # ``errors`` is positional with ``file_ids``: None marks a success,
+            # any other entry a failure. Count by position, not truthiness, so
+            # a failure with an empty message cannot be reported as success.
+            failed=sum(1 for err in errors if err is not None),
             chunks=n_chunks,
             graph_nodes=graph_nodes,
             total_ms=round((time.perf_counter() - start) * 1000, 1),
@@ -975,7 +1123,7 @@ class SemanticaRetrievalPipeline(BaseFileIndexRetriever):
             SEARCH_CANDIDATE_MAX,
         )
         with _semantica_lock:
-            vector_store = _get_vector_store(self._semantica_store_path())
+            vector_store = _verified_vector_store(self._semantica_store_path())
             results = vector_store.search(text, limit=limit)
 
         docs: list[RetrievedDocument] = []
