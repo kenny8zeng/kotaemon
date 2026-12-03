@@ -1,0 +1,271 @@
+# Grove image CI: validate the image on PRs, publish it on release tags.
+#
+# Separate from the upstream build-push-docker.yaml (which builds the upstream
+# Dockerfile lite/full/ollama stages). Grove ships its own Dockerfile.grove with
+# two CPython environments inside — see README.grove.md, section "CI / 镜像发布".
+#
+#   PR          -> build only (never pushed) + smoke the built image
+#   v*/grove-v* -> build, push to ghcr.io/<owner>/kotaemon, smoke the built image
+#   manual      -> same as a tag run, tag suffix and platforms are inputs
+name: grove-image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "libs/**"
+      - "scripts/**"
+      - "Dockerfile.grove"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/grove-image.yaml"
+  push:
+    tags:
+      - "v*"
+      - "grove-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag suffix (results in grove-<tag>); defaults to the short SHA"
+        required: false
+        type: string
+      platforms:
+        description: "Build platforms (arm64 is slow, opt in only when needed)"
+        required: false
+        type: choice
+        default: linux/amd64
+        options:
+          - linux/amd64
+          - linux/amd64,linux/arm64
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/kotaemon
+  PLATFORMS: ${{ inputs.platforms || 'linux/amd64' }}
+  # One GHA cache scope per platform set: an amd64-only build and a multi-arch
+  # build do not share layers usefully and would evict each other.
+  CACHE_SCOPE: ${{ (inputs.platforms || 'linux/amd64') == 'linux/amd64' && 'grove-amd64' || 'grove-multi' }}
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: grove-image-${{ github.ref }}
+  # Never cancel a tag run halfway through a push; PR runs are disposable.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build Grove image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      pushed: ${{ steps.tags.outputs.push }}
+      tags: ${{ steps.tags.outputs.tags }}
+    steps:
+      # A full Grove image is ~4.5 GB before layer dedup; the runner needs room.
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve image tags
+        id: tags
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          push=false
+          tags=()
+
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              # Validation only. Tagged so the build log says which commit it was.
+              tags+=("grove-pr-${GITHUB_SHA::7}")
+              ;;
+            push)
+              push=true
+              # v1.2.3 and grove-v1.2.3 publish the same image tag (the grove-
+              # prefix is stripped), and both move grove-latest when x.y.z is a
+              # plain release — pre-releases such as v1.2.3-rc1 only get their own.
+              base="${GITHUB_REF_NAME#grove-}"
+              tags+=("grove-${base}")
+              if [[ "$base" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                tags+=("grove-latest")
+              fi
+              ;;
+            workflow_dispatch)
+              push=true
+              suffix="${INPUT_TAG:-$(git rev-parse --short HEAD)}"
+              tags+=("grove-${suffix}")
+              ;;
+            *)
+              echo "::error::unsupported event: $GITHUB_EVENT_NAME"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "push=${push}"
+            echo "tags<<GROVE_TAGS"
+            printf '%s\n' "${tags[@]}" | sed "s|^|${IMAGE}:|"
+            echo "GROVE_TAGS"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        if: env.PLATFORMS != 'linux/amd64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          image: tonistiigi/binfmt:latest
+          platforms: arm64,arm
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the Container registry
+        if: steps.tags.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Grove image
+        uses: docker/build-push-action@v6
+        with:
+          file: Dockerfile.grove
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: ${{ steps.tags.outputs.push == 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
+          cache-to: type=gha,scope=${{ env.CACHE_SCOPE }},mode=max
+
+  # The build job cannot hand a 4.5 GB image to another job cheaply (docker save
+  # is huge). So this job takes the image the cheap way: a tag run pulls what was
+  # just published, a PR run rebuilds locally from the GHA cache the build job
+  # wrote (a cache hit, not a rebuild). Then it boots the container and proves
+  # that it actually serves.
+  verify:
+    name: Smoke test Grove image
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve the image under test
+        env:
+          PUSHED: ${{ needs.build.outputs.pushed }}
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUSHED" == "true" ]]; then
+            # Smoke the exact bytes that were just published.
+            echo "IMAGE=$(head -n 1 <<<"$TAGS")" >>"$GITHUB_ENV"
+          else
+            # PR builds are not pushed; the same image is rebuilt below from the
+            # GHA cache the build job wrote.
+            echo "IMAGE=grove:pr" >>"$GITHUB_ENV"
+          fi
+
+      - name: Log in to the Container registry
+        if: needs.build.outputs.pushed == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the published image
+        if: needs.build.outputs.pushed == 'true'
+        run: docker pull "$IMAGE"
+
+      # gha cache needs the ACTIONS_CACHE_* variables that only the action
+      # injects, so the PR path must go through build-push-action, not a shell
+      # `docker buildx build`. Cost on a hit: pulling layers, no rebuild.
+      - name: Rebuild the unpublished PR image from the build cache
+        if: needs.build.outputs.pushed != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          file: Dockerfile.grove
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
+
+      # No --healthcheck: the image HEALTHCHECK is strict by default (it requires
+      # FalkorDB/Qdrant) and would flap here. The explicit step below is the judge.
+      - name: Start the container
+        run: docker run -d --name grove --no-healthcheck -p 17860:7860 "$IMAGE"
+
+      # First boot creates the app sqlite and resolves the tokenizer, so wait up
+      # to 6 minutes instead of a fixed sleep. Three consecutive 200s, because a
+      # single early answer can be followed by a reload.
+      - name: Wait for the app to answer HTTP 200
+        run: |
+          set -euo pipefail
+          deadline=$(( SECONDS + 360 ))
+          status=000
+          ok=0
+          while (( SECONDS < deadline )); do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:17860/ || true)
+            if [[ "$status" == "200" ]]; then
+              ok=$(( ok + 1 ))
+              if (( ok >= 3 )); then
+                echo "app is up (3x HTTP 200) after ${SECONDS}s"
+                exit 0
+              fi
+            else
+              ok=0
+            fi
+            sleep 5
+          done
+          echo "::error::app did not stay up within 360s (last status: ${status})"
+          exit 1
+
+      # --skip-external: no FalkorDB/Qdrant inside CI; still checks sidecar
+      # import and the app root, i.e. both CPython environments work.
+      - name: Healthcheck in the container
+        run: docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py --skip-external
+
+      - name: Import semantica from the sidecar venv
+        run: |
+          docker exec grove /app/.venv/bin/python -c \
+            "import sys; sys.path.insert(0,'/app/.semantica-venv/lib/python3.12/site-packages'); import semantica; print(semantica.__version__)"
+
+      - name: Dump container logs
+        if: failure()
+        run: |
+          docker ps -a
+          docker logs grove || true

@@ -171,6 +171,42 @@ docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py --skip-exte
 外部服务未接时 Grove 仍可启动（图腿跳过、换芯路线不可用），但此时容器
 `HEALTHCHECK` 会如实报 unhealthy——这正是用来区分「降级」与「真坏」的信号。
 
+### CI / 镜像发布（`.github/workflows/grove-image.yaml`）
+
+上游 `build-push-docker.yaml` 只认上游 `Dockerfile`（lite/full/ollama），Grove 镜像走
+独立工作流，两者互不影响。工作流只用一个 `GITHUB_TOKEN` 登录 GHCR，仓库里不存任何密钥。
+
+| 触发 | 行为 | 镜像 tag |
+|---|---|---|
+| PR → `main`，且改了 `libs/**` `scripts/**` `Dockerfile.grove` `pyproject.toml` `uv.lock` 或工作流本身 | 构建 + 容器冒烟，**不推送** | `grove-pr-<sha7>`（只在本地产物里，不发布） |
+| `push` tag `v1.2.3` 或 `grove-v1.2.3` | 构建 + 推送 + 容器冒烟 | `grove-v1.2.3`；两者都会推 `grove-latest`（预发如 `v1.2.3-rc1` 不会） |
+| `workflow_dispatch` | 构建 + 推送 + 容器冒烟 | `grove-<input tag>`，留空则 `grove-<sha7>` |
+
+镜像名固定 `ghcr.io/<repo owner>/kotaemon`；tag 一律带 `grove-` 前缀并与上游 `-lite`/`-full`
+互不冲突。`grove-v*` 与 `v*` 指向同一个镜像 tag（`grove-` 前缀会被剥掉，不会出现
+`grove-grove-v1.2.3`）。平台默认只 `linux/amd64`
+（Grove 只跑 CPU；arm64 多花两小时），手动触发时可选 `linux/amd64,linux/arm64`，两种平台
+用各自独立的 GHA 构建缓存 scope。单 job 超时：构建 45 分钟、验证 15 分钟。
+
+验证 job 不是只“构建成功”：`verify` 直接冒烟同一份镜像——tag 触发时 `docker pull` 刚推的那个 tag
+（验的是真正发布的字节），PR 触发时用同一套缓存重建（cache hit，不是重新构建）。然后
+`docker run -p 17860:7860`，轮询根路径直到连续 3 次 HTTP 200（最多 6 分钟，首启要建库、解
+tokenizer），再在容器内跑 `scripts/grove_healthcheck.py --skip-external`（要求 exit 0）并从
+sidecar venv 里 `import semantica` 打印版本。失败时会 `docker logs` 打印容器日志。
+
+**CI 里跑不起来的已知前提**：`pull_request` 触发要求该工作流文件已存在于仓库**默认分支**，
+所以在只有本分支的时候，PR 上不会看到 Grove 构建；工作流合进 `main` 之后 PR 校验才生效。
+期间的替代做法是 `workflow_dispatch` 手跑一次（会推送镜像，慎用），或本地照抄验证步骤：
+
+```bash
+docker build -f Dockerfile.grove -t grove:ci .
+docker run -d --name grove --no-healthcheck -p 17860:7860 grove:ci
+docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py --skip-external
+```
+
+PR 里的构建产物不在 GHCR，而是那次 run 的构建缓存（Actions 页面 → 该次 run → caches），
+需要镜像时用上面三条命令在本地重建；PR 的日志里能看到完整的构建耗时与冒烟输出。
+
 ## 外部 embedding / rerank API（OpenAI 兼容）
 
 Grove 的向量腿与 rerank 腿可切到 OpenAI 兼容服务（真实语料验收用），
