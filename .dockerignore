@@ -4,6 +4,9 @@
 __pycache__/
 ktem_app_data/
 env/
+.venv/
+.semantica-venv/
+*.egg-info/
 .pre-commit-config.yaml
 .commitlintrc
 .gitignore

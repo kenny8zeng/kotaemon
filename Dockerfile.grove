@@ -1,0 +1,109 @@
+# syntax=docker/dockerfile:1
+# Grove image — kotaemon shell + Semantica core (see README.grove.md).
+#
+# Two CPython environments on purpose: the main venv carries the kotaemon stack
+# (pydantic<=2.10.6) and the sidecar venv carries semantica 0.7.0
+# (pydantic>=2.13.4). They cannot be merged, so the sidecar site-packages are
+# appended to sys.path at runtime by
+# libs/ktem/ktem/index/file/semantica/syspath.py.
+#
+#   build: docker build -f Dockerfile.grove -t grove:local .
+#   run:   docker run -p 7860:7860 grove:local
+#
+# This file is Grove-specific and intentionally separate from the upstream
+# Dockerfile, which stays untouched to keep the fork rebasable.
+FROM python:3.12-slim AS grove
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONIOENCODING=UTF-8 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never
+
+# System dependencies: same set as the upstream "lite" stage.
+RUN apt-get update -qqy && \
+    apt-get install -y --no-install-recommends \
+        ssh \
+        git \
+        gcc \
+        g++ \
+        poppler-utils \
+        libpoppler-dev \
+        unzip \
+        curl \
+        cargo \
+        && \
+    apt-get autoremove && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+ARG TARGETARCH
+
+WORKDIR /app
+
+# Front-end PDF.js bundle (not tracked in git, fetched at build time).
+COPY scripts/download_pdfjs.sh /app/scripts/download_pdfjs.sh
+RUN chmod +x /app/scripts/download_pdfjs.sh
+ENV PDFJS_PREBUILT_DIR="/app/libs/ktem/ktem/assets/prebuilt/pdfjs-dist"
+RUN bash scripts/download_pdfjs.sh "$PDFJS_PREBUILT_DIR"
+
+RUN pip install --no-cache-dir "uv"
+
+COPY . /app
+COPY .env.example /app/.env
+
+# Main env: the kotaemon shell from the frozen lock, without the dev group.
+# torch is resolved from the PyTorch CPU index and the CUDA runtime wheels are
+# filtered out of the export: Grove embeds and reranks bge models on CPU (see
+# README.grove.md) and the CUDA stack would add ~5.5 GB for nothing. Every other
+# pin is exactly what `uv sync --frozen --no-dev` would install.
+# pdfservices-sdk / graphrag from the upstream lite stage are left out: neither
+# is on the Grove index or retrieval path.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv --python 3.12 /app/.venv && \
+    uv export --frozen --no-dev --no-hashes \
+        --output-file /tmp/requirements.lock && \
+    grep -vE "^(nvidia-|triton==)" /tmp/requirements.lock > /tmp/requirements.cpu.txt && \
+    uv pip install --python /app/.venv/bin/python --torch-backend cpu \
+        -r /tmp/requirements.cpu.txt
+
+# Sidecar venv: semantica needs pydantic>=2.13.4, kotaemon forbids >2.10.6.
+# falkordb is a semantica optional extra (not installed with the base package),
+# qdrant-client / faiss-cpu back the vector legs. Same CPython minor as the main
+# venv — syspath.py derives the site-packages path from sys.version_info.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv --python 3.12 /app/.semantica-venv && \
+    uv pip install --python /app/.semantica-venv/bin/python \
+        "semantica==0.7.0" \
+        "falkordb>=1.8" \
+        qdrant-client \
+        faiss-cpu
+
+# Gradio entry point plus the data/cache directories the app expects to exist.
+RUN mkdir -p /app/ktem_app_data /app/.cache/huggingface && \
+    ln -sfn /app/.cache/huggingface /app/ktem_app_data/huggingface
+
+# Runtime defaults — every value can be overridden with `docker run -e`.
+# KH_GROVE_OFFLINE_ASSETS: serve the vendored front-end libs/fonts, no CDN.
+# HF_HOME: mountable model cache. Note flowsettings.py points HF_HOME at
+# KH_APP_DATA_DIR/huggingface, which is symlinked to this directory above.
+ENV KH_GROVE_OFFLINE_ASSETS=true \
+    KH_SEMANTICA_SIDECAR=/app/.semantica-venv \
+    KH_SEMANTICA_GRAPH_HOST=127.0.0.1 \
+    KH_SEMANTICA_GRAPH_PORT=6379 \
+    KH_SEMANTICA_QDRANT_URL=http://127.0.0.1:6333 \
+    HF_HOME=/app/.cache/huggingface \
+    GRADIO_SERVER_NAME=0.0.0.0 \
+    GRADIO_SERVER_PORT=7860
+
+# Build-time proof that the two environments resolve as intended.
+RUN /app/.venv/bin/python /app/scripts/grove_healthcheck.py \
+    --skip-external --skip-app
+
+EXPOSE 7860
+
+# Strict by default: also requires FalkorDB and Qdrant to be reachable.
+# Run with `--skip-external` (see scripts/grove_healthcheck.py) when the image
+# is started without them attached.
+HEALTHCHECK --interval=30s --timeout=15s --start-period=180s --retries=3 \
+    CMD ["/app/.venv/bin/python", "/app/scripts/grove_healthcheck.py"]
+
+ENTRYPOINT ["sh", "/app/launch.sh"]

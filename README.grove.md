@@ -109,6 +109,68 @@ GROVE_API_BASE=... GROVE_API_KEY=... \
 脚本均复跑幂等（fresh slate），使用 app sqlite 的保留 index id（9901/9902/9905/9906/9911/9912/9921/9923）。
 FalkorDB / Qdrant 连不上时冒烟脚本按各自说明降级（图腿 SKIPPED 或显式报错），不静默改结果语义。
 
+## Docker / Grove 镜像用法
+
+Grove 自带 `Dockerfile.grove`（与上游 `Dockerfile` 分开，保持 fork 可 rebase），
+一个镜像里同时装好**主环境**（kotaemon，pydantic 2.10.x）与 **sidecar 环境**
+（semantica 0.7.0，pydantic 2.13+），运行时靠 `syspath.py` 把 sidecar 的
+site-packages 追加进 `sys.path`。
+
+```bash
+# 构建（约 15-30 分钟，视网络；镜像约 3.5-4 GB）
+docker build -f Dockerfile.grove -t grove:local .
+
+# 启动：FalkorDB / Qdrant 不在容器内，用 -e 指到宿主机
+docker run -d --name grove -p 7860:7860 \
+    -e KH_SEMANTICA_GRAPH_HOST=host.docker.internal \
+    -e KH_SEMANTICA_QDRANT_URL=http://host.docker.internal:6333 \
+    -v grove-data:/app/ktem_app_data \
+    -v grove-hf:/app/.cache/huggingface \
+    grove:local
+```
+
+镜像内 Python 是 **3.12**（三个 `pyproject.toml` 的 `requires-python` 均为 `>=3.12`，
+`uv.lock` 同步重解），主环境由 `uv.lock` 冻结安装（不含 dev 组），torch 走
+**CPU 索引且剔除 CUDA 运行时包**——Grove 的嵌入/重排都在 CPU 上跑，CUDA 那套
+（约 5.5 GB）纯属浪费；默认配置下 `import torch, sentence_transformers` 与
+`import semantica, falkordb` 都可用。上游 lite 阶段额外装的 `pdfservices-sdk`
+与 `graphrag` **不在** Grove 镜像里（不在索引/检索路径上）。
+
+环境变量默认值（`docker run -e` 均可覆盖）：
+
+| 配置项 | 镜像默认 | 用途 |
+|---|---|---|
+| `KH_GROVE_OFFLINE_ASSETS` | `true` | 内网/离线：前端库与字体走仓库内 `assets/vendor/`，不连 CDN |
+| `KH_SEMANTICA_SIDECAR` | `/app/.semantica-venv` | sidecar venv 路径 |
+| `KH_SEMANTICA_GRAPH_HOST` / `_PORT` | `127.0.0.1` / `6379` | FalkorDB |
+| `KH_SEMANTICA_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant（换芯路线向量腿） |
+| `HF_HOME` | `/app/.cache/huggingface` | 模型缓存；`flowsettings.py` 实际把 `HF_HOME` 指向 `$KH_APP_DATA_DIR/huggingface`，镜像里已把它软链到该目录，挂这一个卷即可 |
+| `GRADIO_SERVER_NAME` / `_PORT` | `0.0.0.0` / `7860` | 应用监听地址 |
+
+挂载点：`/app/ktem_app_data`（app sqlite、索引 store、reranker ONNX 工件）与
+`/app/.cache/huggingface`（bge 模型缓存）。启动脚本沿用上游 `launch.sh`；其中的
+`ollama serve &` 在镜像里不存在 ollama，会打印一行 not found 后照常启动 `app.py`，
+不影响服务。
+
+### 健康自检 `scripts/grove_healthcheck.py`
+
+四项检查：sidecar 可 import（`semantica` + `falkordb`）、FalkorDB PING、Qdrant
+`/healthz`、app 根路径 HTTP 200；任一项失败打印失败原因并以非零退出。
+
+```bash
+# 容器内（镜像 HEALTHCHECK 用的就是这条：FalkorDB/Qdrant 不通即 unhealthy）
+docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py
+
+# 只验 sidecar 与 app（没接外部服务时）
+docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py --skip-external
+
+# 构建期/CI 只验两套 Python 环境（不需要任何网络）
+/app/.venv/bin/python scripts/grove_healthcheck.py --skip-external --skip-app
+```
+
+外部服务未接时 Grove 仍可启动（图腿跳过、换芯路线不可用），但此时容器
+`HEALTHCHECK` 会如实报 unhealthy——这正是用来区分「降级」与「真坏」的信号。
+
 ## 外部 embedding / rerank API（OpenAI 兼容）
 
 Grove 的向量腿与 rerank 腿可切到 OpenAI 兼容服务（真实语料验收用），
