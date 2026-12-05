@@ -180,9 +180,9 @@ def drop_graph(graph_name: str) -> None:
 
 def vector_rows_by_file(index) -> dict[str, list[str]]:
     """{source_id: [vector row target_ids]} from the index's Index table."""
+    from ktem.db.models import engine
     from sqlalchemy import select
     from sqlalchemy.orm import Session
-    from ktem.db.models import engine
 
     grouped: dict[str, list[str]] = {}
     with Session(engine) as session:
@@ -213,22 +213,23 @@ def main() -> int:
     if not args.corpus:
         args.corpus = [REPO_ROOT / "scripts" / "sample_docs"]
 
-    from qdrant_client import QdrantClient
+    from ktem.db.models import engine
+    from ktem.embeddings.manager import embedding_models_manager
+    from ktem.index.file import FileIndex
+    from ktem.index.file.pipelines import DocumentRetrievalPipeline
+    from ktem.index.file.semantica.vectorstore import SemanticaVectorStore
     from llama_index.core.vector_stores.types import (
         FilterOperator,
         MetadataFilter,
         MetadataFilters,
         VectorStoreQueryMode,
     )
-    from ktem.db.models import engine
-    from ktem.embeddings.manager import embedding_models_manager
-    from ktem.index.file import FileIndex
-    from ktem.index.file.pipelines import DocumentRetrievalPipeline
-    from ktem.index.file.semantica.vectorstore import SemanticaVectorStore
-    from kotaemon.embeddings.base import BaseEmbeddings
-    from kotaemon.base import DocumentWithEmbedding
+    from qdrant_client import QdrantClient
     from sqlalchemy import text as sa_text
     from sqlalchemy.orm import Session
+
+    from kotaemon.base import DocumentWithEmbedding
+    from kotaemon.embeddings.base import BaseEmbeddings
 
     report: dict = {}
 

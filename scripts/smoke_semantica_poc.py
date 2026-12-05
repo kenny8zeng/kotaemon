@@ -173,9 +173,9 @@ def main() -> int:
     # the faiss-vs-Index-rows invariants below hold without orphan history
     import shutil
 
+    from ktem.db.models import engine
     from sqlalchemy import text as sa_text
     from sqlalchemy.orm import Session
-    from ktem.db.models import engine
 
     store_dir = semantica_store_dir(f"kh_index_{SMOKE_INDEX_ID}")
     with Session(engine) as session:

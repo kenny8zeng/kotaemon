@@ -240,10 +240,9 @@ def configure_rerank_backend(backend: str) -> None:
 # index build / reuse
 # --------------------------------------------------------------------------
 def drop_index_sqlite(index_id: int) -> None:
+    from ktem.db.models import engine
     from sqlalchemy import text as sa_text
     from sqlalchemy.orm import Session
-
-    from ktem.db.models import engine
 
     with Session(engine) as session:
         for table in (
@@ -321,10 +320,9 @@ def build_index(index_id: int, collection: str, files: list[Path], fresh: bool):
 
 def existing_file_ids(index, files: list[Path]) -> list[str]:
     """file_ids of an already indexed corpus (name -> id from the Source table)."""
+    from ktem.db.models import engine
     from sqlalchemy import select
     from sqlalchemy.orm import Session
-
-    from ktem.db.models import engine
 
     with Session(engine) as session:
         rows = session.execute(select(index._resources["Source"])).all()

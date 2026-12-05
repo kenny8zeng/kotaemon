@@ -42,8 +42,6 @@ if not hasattr(ml_dtypes, "float8_e8m0fnu"):
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-from transformers import AutoModelForSequenceClassification, AutoTokenizer  # noqa: E402
-
 from ktem.index.file.semantica.pipelines import (  # noqa: E402
     SEMANTICA_RERANKER_MAX_LENGTH,
     SEMANTICA_RERANKER_MODEL,
@@ -51,6 +49,7 @@ from ktem.index.file.semantica.pipelines import (  # noqa: E402
     _reranker_model_path,
 )
 from theflow.settings import settings as flowsettings  # noqa: E402
+from transformers import AutoModelForSequenceClassification, AutoTokenizer  # noqa: E402
 
 
 def main() -> int:

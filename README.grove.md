@@ -59,13 +59,13 @@ uv pip install --python .semantica-venv/bin/python falkordb==1.8.2
 
 ### 外部服务清单
 
-| 配置项 | 默认 | 用途 |
-|---|---|---|
-| `KH_SEMANTICA_GRAPH_HOST` / `KH_SEMANTICA_GRAPH_PORT` | `127.0.0.1` / `6379` | FalkorDB（RESP 6379 协议），GroveChunk 图腿 |
-| `KH_SEMANTICA_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant，换芯路线向量腿 |
-| `KH_SEMANTICA_URL` | `http://127.0.0.1:8000` | Semantica server REST **治理面**（/health、图统计、手工 bulk import），**不进检索/索引热路径** |
-| `KH_SEMANTICA_SIDECAR` | 仓库根 `.semantica-venv/` | sidecar venv 路径覆盖（可选） |
-| `KH_VECTORSTORE` | 默认 Chroma | 换芯时 `__type__` 指向 `ktem.index.file.semantica.vectorstore.SemanticaVectorStore` + `url=KH_SEMANTICA_QDRANT_URL`（flowsettings.py 内有注释示例） |
+| 配置项                                                | 默认                      | 用途                                                                                                                                                |
+| ----------------------------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `KH_SEMANTICA_GRAPH_HOST` / `KH_SEMANTICA_GRAPH_PORT` | `127.0.0.1` / `6379`      | FalkorDB（RESP 6379 协议），GroveChunk 图腿                                                                                                         |
+| `KH_SEMANTICA_QDRANT_URL`                             | `http://127.0.0.1:6333`   | Qdrant，换芯路线向量腿                                                                                                                              |
+| `KH_SEMANTICA_URL`                                    | `http://127.0.0.1:8000`   | Semantica server REST **治理面**（/health、图统计、手工 bulk import），**不进检索/索引热路径**                                                      |
+| `KH_SEMANTICA_SIDECAR`                                | 仓库根 `.semantica-venv/` | sidecar venv 路径覆盖（可选）                                                                                                                       |
+| `KH_VECTORSTORE`                                      | 默认 Chroma               | 换芯时 `__type__` 指向 `ktem.index.file.semantica.vectorstore.SemanticaVectorStore` + `url=KH_SEMANTICA_QDRANT_URL`（flowsettings.py 内有注释示例） |
 
 图名 = collection 名（`kh_index_{id}`）；Qdrant collection 名沿用 kotaemon 传入名。
 
@@ -138,16 +138,16 @@ docker run -d --name grove -p 7860:7860 \
 
 环境变量默认值（`docker run -e` 均可覆盖）：
 
-| 配置项 | 镜像默认 | 用途 |
-|---|---|---|
-| `KH_GROVE_OFFLINE_ASSETS` | `true` | 内网/离线：前端库与字体走仓库内 `assets/vendor/`，不连 CDN |
-| `KH_SEMANTICA_SIDECAR` | `/app/.semantica-venv` | sidecar venv 路径 |
-| `KH_SEMANTICA_GRAPH_HOST` / `_PORT` | `127.0.0.1` / `6379` | FalkorDB |
-| `KH_SEMANTICA_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant（换芯路线向量腿） |
-| `HF_HOME` | `/app/.cache/huggingface` | 模型缓存；`flowsettings.py` 实际把 `HF_HOME` 指向 `$KH_APP_DATA_DIR/huggingface`，镜像里已把它软链到该目录，挂这一个卷即可 |
-| `HF_HUB_OFFLINE` | `1` | 运行时不联网。镜像已内置 embedding 模型（见下节），离线即可索引；要允许下载用 `-e HF_HUB_OFFLINE=0` |
-| `HF_ENDPOINT` | 构建期 `https://hf-mirror.com` | **构建参数**（`--build-arg HF_ENDPOINT=...`），只在拉取内置模型时用；直连 huggingface.co 在本环境被封（P0 证据），换成你的镜像源或 `""` 用库默认 |
-| `GRADIO_SERVER_NAME` / `_PORT` | `0.0.0.0` / `7860` | 应用监听地址 |
+| 配置项                              | 镜像默认                       | 用途                                                                                                                                             |
+| ----------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `KH_GROVE_OFFLINE_ASSETS`           | `true`                         | 内网/离线：前端库与字体走仓库内 `assets/vendor/`，不连 CDN                                                                                       |
+| `KH_SEMANTICA_SIDECAR`              | `/app/.semantica-venv`         | sidecar venv 路径                                                                                                                                |
+| `KH_SEMANTICA_GRAPH_HOST` / `_PORT` | `127.0.0.1` / `6379`           | FalkorDB                                                                                                                                         |
+| `KH_SEMANTICA_QDRANT_URL`           | `http://127.0.0.1:6333`        | Qdrant（换芯路线向量腿）                                                                                                                         |
+| `HF_HOME`                           | `/app/.cache/huggingface`      | 模型缓存；`flowsettings.py` 实际把 `HF_HOME` 指向 `$KH_APP_DATA_DIR/huggingface`，镜像里已把它软链到该目录，挂这一个卷即可                       |
+| `HF_HUB_OFFLINE`                    | `1`                            | 运行时不联网。镜像已内置 embedding 模型（见下节），离线即可索引；要允许下载用 `-e HF_HUB_OFFLINE=0`                                              |
+| `HF_ENDPOINT`                       | 构建期 `https://hf-mirror.com` | **构建参数**（`--build-arg HF_ENDPOINT=...`），只在拉取内置模型时用；直连 huggingface.co 在本环境被封（P0 证据），换成你的镜像源或 `""` 用库默认 |
+| `GRADIO_SERVER_NAME` / `_PORT`      | `0.0.0.0` / `7860`             | 应用监听地址                                                                                                                                     |
 
 挂载点：`/app/ktem_app_data`（app sqlite、索引 store、reranker ONNX 工件）与
 `/app/.cache/huggingface`（bge 模型缓存）。启动脚本沿用上游 `launch.sh`；其中的
@@ -167,11 +167,11 @@ docker run -d --name grove -p 7860:7860 \
 
 三级质量档（健康检查会打印当前档位：`[info] reranker: ...`）：
 
-| 档位 | 条件 | 命令示例 | 说明 |
-|---|---|---|---|
-| ① 默认（降级档） | 不挂模型、不配 API | `docker run -p 7860:7860 grove:local` | 只做向量召回，按向量分排序；日志有 `rerank.degraded` 警告，检索照常返回 |
-| ② 本地重排 | 挂上含 reranker 的模型缓存 | `docker run -v /host/hf-cache:/app/.cache/huggingface grove:local` | 挂载目录需含 `models--BAAI--bge-reranker-base` snapshot，或把 `bge-reranker-base-fp32.onnx` 放进 `/app/ktem_app_data/semantica_reranker/`（ONNX 档最快）；导出脚本 `scripts/export_semantica_reranker_onnx.py` |
-| ③ API 重排（最佳） | 配外部 `/rerank` | `docker run -e KH_SEMANTICA_RERANKER_BACKEND=api -e KH_GROVE_RERANK_API_BASE=... -e KH_GROVE_RERANK_API_KEY=... -e KH_GROVE_RERANK_MODEL=... grove:local` | 走 OpenAI 兼容 `/rerank`；调用失败会 warn 并退回本地档（②不可用时再退回①） |
+| 档位               | 条件                       | 命令示例                                                                                                                                                  | 说明                                                                                                                                                                                                           |
+| ------------------ | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ① 默认（降级档）   | 不挂模型、不配 API         | `docker run -p 7860:7860 grove:local`                                                                                                                     | 只做向量召回，按向量分排序；日志有 `rerank.degraded` 警告，检索照常返回                                                                                                                                        |
+| ② 本地重排         | 挂上含 reranker 的模型缓存 | `docker run -v /host/hf-cache:/app/.cache/huggingface grove:local`                                                                                        | 挂载目录需含 `models--BAAI--bge-reranker-base` snapshot，或把 `bge-reranker-base-fp32.onnx` 放进 `/app/ktem_app_data/semantica_reranker/`（ONNX 档最快）；导出脚本 `scripts/export_semantica_reranker_onnx.py` |
+| ③ API 重排（最佳） | 配外部 `/rerank`           | `docker run -e KH_SEMANTICA_RERANKER_BACKEND=api -e KH_GROVE_RERANK_API_BASE=... -e KH_GROVE_RERANK_API_KEY=... -e KH_GROVE_RERANK_MODEL=... grove:local` | 走 OpenAI 兼容 `/rerank`；调用失败会 warn 并退回本地档（② 不可用时再退回 ①）                                                                                                                                   |
 
 ### 健康自检 `scripts/grove_healthcheck.py`
 
@@ -181,7 +181,7 @@ docker run -d --name grove -p 7860:7860 \
 另有两项默认不参与判定的输出：
 
 - `[info] reranker`：当前检索质量档位（`api` / `onnx` / `torch` / `degraded`），**degraded
-  不算失败**——只提示「现在是①默认档」。
+  不算失败**——只提示「现在是 ① 默认档」。
 - `[ok] embedding model`：只在加 `--check-embedding` 时跑。它要 import ktem（约 100s），
   比 HEALTHCHECK 的 30s 间隔还长，所以镜像把它放在**构建期**跑（构建时即验证内置模型能在
   `HF_HUB_OFFLINE=1` 下回答 512 维），运行期由索引/检索入口的探针兜住。
@@ -210,11 +210,11 @@ docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py \
 上游 `build-push-docker.yaml` 只认上游 `Dockerfile`（lite/full/ollama），Grove 镜像走
 独立工作流，两者互不影响。工作流只用一个 `GITHUB_TOKEN` 登录 GHCR，仓库里不存任何密钥。
 
-| 触发 | 行为 | 镜像 tag |
-|---|---|---|
-| PR → `main`，且改了 `libs/**` `scripts/**` `Dockerfile.grove` `pyproject.toml` `uv.lock` 或工作流本身 | 构建 + 容器冒烟，**不推送** | `grove-pr-<sha7>`（只在本地产物里，不发布） |
-| `push` tag `v1.2.3` 或 `grove-v1.2.3` | 构建 + 推送 + 容器冒烟 | `grove-v1.2.3`；两者都会推 `grove-latest`（预发如 `v1.2.3-rc1` 不会） |
-| `workflow_dispatch` | 构建 + 推送 + 容器冒烟 | `grove-<input tag>`，留空则 `grove-<sha7>` |
+| 触发                                                                                                  | 行为                        | 镜像 tag                                                              |
+| ----------------------------------------------------------------------------------------------------- | --------------------------- | --------------------------------------------------------------------- |
+| PR → `main`，且改了 `libs/**` `scripts/**` `Dockerfile.grove` `pyproject.toml` `uv.lock` 或工作流本身 | 构建 + 容器冒烟，**不推送** | `grove-pr-<sha7>`（只在本地产物里，不发布）                           |
+| `push` tag `v1.2.3` 或 `grove-v1.2.3`                                                                 | 构建 + 推送 + 容器冒烟      | `grove-v1.2.3`；两者都会推 `grove-latest`（预发如 `v1.2.3-rc1` 不会） |
+| `workflow_dispatch`                                                                                   | 构建 + 推送 + 容器冒烟      | `grove-<input tag>`，留空则 `grove-<sha7>`                            |
 
 镜像名固定 `ghcr.io/<repo owner>/kotaemon`；tag 一律带 `grove-` 前缀并与上游 `-lite`/`-full`
 互不冲突。`grove-v*` 与 `v*` 指向同一个镜像 tag（`grove-` 前缀会被剥掉，不会出现
@@ -247,16 +247,16 @@ Grove 的向量腿与 rerank 腿可切到 OpenAI 兼容服务（真实语料验�
 实现见 `libs/ktem/ktem/index/file/semantica/api_models.py`。**默认全本地**：不设任何
 `KH_GROVE_*` 时行为与之前完全一致（bge-small-zh 512 维 + 本地 reranker）。
 
-| 配置项 | 默认 | 用途 |
-|---|---|---|
-| `KH_GROVE_EMBEDDING_PROVIDER` | `local` | `local`＝本地 bge-small-zh（向后兼容）；`api`＝走 `/v1/embeddings` |
-| `KH_GROVE_EMBEDDING_API_BASE` | 空 | embedding 服务 base URL，须含 `/v1` |
-| `KH_GROVE_EMBEDDING_API_KEY` | 空 | embedding 服务 key（只进 Authorization 头，不落日志/不落盘） |
-| `KH_GROVE_EMBEDDING_MODEL` | 空 | embedding 模型名（由部署方从验收环境变量注入） |
-| `KH_SEMANTICA_RERANKER_BACKEND` | `onnx` | `onnx`/`torch`＝本地；`api`＝走 `/v1/rerank` |
-| `KH_GROVE_RERANK_API_BASE` | 空 | rerank 服务 base URL，须含 `/v1` |
-| `KH_GROVE_RERANK_API_KEY` | 空 | rerank 服务 key |
-| `KH_GROVE_RERANK_MODEL` | 空 | rerank 模型名（由部署方从验收环境变量注入） |
+| 配置项                          | 默认    | 用途                                                               |
+| ------------------------------- | ------- | ------------------------------------------------------------------ |
+| `KH_GROVE_EMBEDDING_PROVIDER`   | `local` | `local`＝本地 bge-small-zh（向后兼容）；`api`＝走 `/v1/embeddings` |
+| `KH_GROVE_EMBEDDING_API_BASE`   | 空      | embedding 服务 base URL，须含 `/v1`                                |
+| `KH_GROVE_EMBEDDING_API_KEY`    | 空      | embedding 服务 key（只进 Authorization 头，不落日志/不落盘）       |
+| `KH_GROVE_EMBEDDING_MODEL`      | 空      | embedding 模型名（由部署方从验收环境变量注入）                     |
+| `KH_SEMANTICA_RERANKER_BACKEND` | `onnx`  | `onnx`/`torch`＝本地；`api`＝走 `/v1/rerank`                       |
+| `KH_GROVE_RERANK_API_BASE`      | 空      | rerank 服务 base URL，须含 `/v1`                                   |
+| `KH_GROVE_RERANK_API_KEY`       | 空      | rerank 服务 key                                                    |
+| `KH_GROVE_RERANK_MODEL`         | 空      | rerank 模型名（由部署方从验收环境变量注入）                        |
 
 要点：
 
@@ -292,12 +292,12 @@ export KH_GROVE_EMBEDDING_PROVIDER=api \
 
 ## 已知降级清单（相对标准 kotaemon File Collection）
 
-| 降级项 | 现状 |
-|---|---|
-| MMR 多样性检索 | 不暴露；换芯 collection 上显式 `NotImplementedError`（宁响勿错，不静默错结果） |
-| 缩略图 / 非 text chunk | Semantica 腿只索引 text chunk，thumbnail 等无向量/图腿 |
-| 表格增强（prioritize_table，裸 Chroma `where`） | 不暴露；换芯 collection 上显式报错 |
-| FTS text/hybrid 模式 | 全文检索档仍由保留的 LanceDB docstore 承担（en_stem 中文弱，与主线一致，非 Grove 引入） |
+| 降级项                                          | 现状                                                                                    |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------- |
+| MMR 多样性检索                                  | 不暴露；换芯 collection 上显式 `NotImplementedError`（宁响勿错，不静默错结果）          |
+| 缩略图 / 非 text chunk                          | Semantica 腿只索引 text chunk，thumbnail 等无向量/图腿                                  |
+| 表格增强（prioritize_table，裸 Chroma `where`） | 不暴露；换芯 collection 上显式报错                                                      |
+| FTS text/hybrid 模式                            | 全文检索档仍由保留的 LanceDB docstore 承担（en_stem 中文弱，与主线一致，非 Grove 引入） |
 
 ## 遗留台账
 
