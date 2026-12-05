@@ -1,9 +1,18 @@
 name: Auto Bump and Release
 
+# Fork note: upstream ran this on every push to main, which auto-cut a v* patch tag
+# and force-pushed a `latest` branch. Grove publishes its own images from grove-v*
+# tags (see .github/workflows/grove-image.yaml), so automatic bumping both collides
+# with that scheme and rewrites tags we did not ask for. Manual trigger only.
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type"
+        required: false
+        default: patch
+        type: choice
+        options: [patch, minor, major]
 
 jobs:
   auto-bump-and-release:
