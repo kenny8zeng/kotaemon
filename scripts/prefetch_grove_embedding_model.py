@@ -61,14 +61,38 @@ def _cache_dir() -> str:
 
 
 def prefetch() -> int:
-    """Download the model into ``HF_HOME`` (network required)."""
-    path = snapshot_download(
-        repo_id=EMBEDDING_MODEL,
-        cache_dir=_cache_dir(),
-        allow_patterns=ALLOW_PATTERNS,
+    """Download the model into ``HF_HOME`` (network required).
+
+    The endpoint is tried in order: whatever ``HF_ENDPOINT`` asks for first, then
+    the public Hugging Face hub. The mirror is fast from mainland China and the
+    public hub is fast from CI runners elsewhere, so a single fixed endpoint
+    makes the build fail in one of the two places. ``HF_HUB_OFFLINE`` is cleared
+    for the duration of the download because the Dockerfile sets it for the
+    later verify step.
+    """
+    endpoint = os.environ.get("HF_ENDPOINT", "").rstrip("/")
+    candidates = [e for e in (endpoint, "https://huggingface.co") if e]
+    seen: list[str] = []
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.append(candidate)
+        os.environ["HF_ENDPOINT"] = candidate
+        os.environ.pop("HF_HUB_OFFLINE", None)
+        try:
+            path = snapshot_download(
+                repo_id=EMBEDDING_MODEL,
+                cache_dir=_cache_dir(),
+                allow_patterns=ALLOW_PATTERNS,
+            )
+        except Exception as exc:  # noqa: BLE001 - report and try the next endpoint
+            print(f"{candidate} failed: {type(exc).__name__}: {exc}")
+            continue
+        print(f"preloaded {EMBEDDING_MODEL} from {candidate} -> {path}")
+        return 0
+    raise SystemExit(
+        "could not download the embedding model from any endpoint: " + ", ".join(seen)
     )
-    print(f"preloaded {EMBEDDING_MODEL} -> {path}")
-    return 0
 
 
 def verify() -> int:

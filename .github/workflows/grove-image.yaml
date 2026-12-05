@@ -148,6 +148,11 @@ jobs:
           platforms: ${{ env.PLATFORMS }}
           push: ${{ steps.tags.outputs.push == 'true' }}
           tags: ${{ steps.tags.outputs.tags }}
+          # GitHub-hosted runners reach huggingface.co but not the China mirror,
+          # so CI starts at the public hub; the prefetch script falls back to
+          # hf-mirror.com if that is unreachable (and vice versa locally).
+          build-args: |
+            HF_ENDPOINT=https://huggingface.co
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
