@@ -1,3 +1,11 @@
+# Vendored front-end bundles under libs/ktem/ktem/assets/vendor are
+# third-party minified builds. Formatting fixes or spell-checkers would
+# rewrite them (and mypy treats them as modules), so every hook skips it.
+exclude: |
+  (?x)^(
+    templates/.*
+    | libs/ktem/ktem/assets/vendor/.*
+  )$
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.3.0
@@ -62,7 +70,6 @@ repos:
             types-tzlocal,
           ]
         args: ["--check-untyped-defs", "--ignore-missing-imports"]
-        exclude: "^templates/"
   - repo: https://github.com/codespell-project/codespell
     rev: v2.2.4
     hooks:
