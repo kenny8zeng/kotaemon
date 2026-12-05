@@ -1,5 +1,5 @@
-{"id": "q01", "query": "退货运费由谁承担？", "expected_file": "01-退换货政策示例.md", "anchor": "退货运费由买家承担", "answer_key": ["买家承担", "质量问题由商家承担"], "difficulty": "easy"}
-{"id": "q02", "query": "PS-500 的额定容量是多少？", "expected_file": "02-产品参数示例.md", "anchor": "512Wh", "answer_key": ["512Wh"], "difficulty": "easy"}
-{"id": "q03", "query": "偏远地区配送要额外加收多少运费？", "expected_file": "03-物流配送示例.md", "anchor": "加收 20 元远程配送费", "answer_key": ["20 元", "基础运费另计"], "difficulty": "medium"}
-{"id": "q04", "query": "电池的保修期是多长？", "expected_file": "04-售后维修示例.md", "anchor": "电池与电源适配器保修六个月", "answer_key": ["六个月", "自签收之日起"], "difficulty": "medium"}
-{"id": "q05", "query": "电子发票什么时候能收到？", "expected_file": "05-常见问题示例.md", "anchor": "电子发票在发货后三个工作日内发送", "answer_key": ["发货后三个工作日内", "发送到订单绑定邮箱"], "difficulty": "easy"}
+{"id": "q01", "query": "退货运费由谁承担？", "expected_file": "01-return-refund-policy.md", "anchor": "退货运费由买家承担", "answer_key": ["买家承担", "质量问题由商家承担"], "difficulty": "easy"}
+{"id": "q02", "query": "PS-500 的额定容量是多少？", "expected_file": "02-product-specs.md", "anchor": "512Wh", "answer_key": ["512Wh"], "difficulty": "easy"}
+{"id": "q03", "query": "偏远地区配送要额外加收多少运费？", "expected_file": "03-shipping.md", "anchor": "加收 20 元远程配送费", "answer_key": ["20 元", "基础运费另计"], "difficulty": "medium"}
+{"id": "q04", "query": "电池的保修期是多长？", "expected_file": "04-after-sales-repair.md", "anchor": "电池与电源适配器保修六个月", "answer_key": ["六个月", "自签收之日起"], "difficulty": "medium"}
+{"id": "q05", "query": "电子发票什么时候能收到？", "expected_file": "05-faq.md", "anchor": "电子发票在发货后三个工作日内发送", "answer_key": ["发货后三个工作日内", "发送到订单绑定邮箱"], "difficulty": "easy"}

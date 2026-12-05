@@ -4,8 +4,8 @@ Builds two private SemanticaFileIndex collections (kh_index_9911 / kh_index_9912
 and two real ktem users (sqlmodel-inserted User rows, the light branch of the
 task contract), then indexes through the real SemanticaIndexingPipeline:
 
-    index 9911: userA -> f1.md, f2.md        userB -> f3.md
-    index 9912: userA -> f1.md (same name)   userB -> f3.md (same name)
+    index 9911: user-alice -> f1.md, f2.md        user-bob -> f3.md
+    index 9912: user-alice -> f1.md (same name)   user-bob -> f3.md (same name)
 
 (the two users share file names across indexes on purpose: per-index Source
 tables must hold both copies independently on the (name, user) unique
@@ -24,11 +24,11 @@ Assertions (the T5 matrix legs):
        kh_index_9911 carries collection=kh_index_9911 (and 0 nodes of the
        other collection), per-collection node counts equal the per-index
        vector-row counts, and the two graphs never mix
-    4. delete isolation: userA deletes one of her index-9911 files through the
+    4. delete isolation: user-alice deletes one of her index-9911 files through the
        real UI delete path (rows + index._vs.delete + docstore); the three
        legs (faiss / vector rows / graph nodes) shrink exactly by that file's
-       chunk count and userB's chunks stay intact in all three legs (plus a
-       positive-control retrieval for userB)
+       chunk count and user-bob's chunks stay intact in all three legs (plus a
+       positive-control retrieval for user-bob)
 
 Usage (from the kotaemon repo root, repeatable):
     .venv/bin/python scripts/smoke_semantica_isolation.py
@@ -132,9 +132,9 @@ def find_chinese_md_docs(roots: list[Path], limit: int) -> list[Path]:
 
 def count_vector_rows(index, file_ids: list[str] | None = None) -> int:
     """Index-table vector rows (whole index or scoped to file_ids)."""
+    from ktem.db.models import engine
     from sqlalchemy import select
     from sqlalchemy.orm import Session
-    from ktem.db.models import engine
 
     cond = [index._resources["Index"].relation_type == "vector"]
     if file_ids is not None:
@@ -147,9 +147,9 @@ def count_vector_rows(index, file_ids: list[str] | None = None) -> int:
 
 def file_list_names(index, user_id: str) -> list[str]:
     """Files a user sees: ui.list_file's Source.user filter (private index)."""
+    from ktem.db.models import engine
     from sqlalchemy import select
     from sqlalchemy.orm import Session
-    from ktem.db.models import engine
 
     Source = index._resources["Source"]
     with Session(engine) as session:
@@ -159,9 +159,9 @@ def file_list_names(index, user_id: str) -> list[str]:
 
 def all_source_names(index) -> list[str]:
     """The unfiltered Source table (what the user filter must be hiding)."""
+    from ktem.db.models import engine
     from sqlalchemy import select
     from sqlalchemy.orm import Session
-    from ktem.db.models import engine
 
     Source = index._resources["Source"]
     with Session(engine) as session:
@@ -209,9 +209,6 @@ def main() -> int:
 
     import shutil
 
-    from sqlalchemy import delete as sa_delete
-    from sqlalchemy import select, text as sa_text
-    from sqlalchemy.orm import Session
     from ktem.db.models import User, engine
     from ktem.index.file.semantica import SemanticaFileIndex
     from ktem.index.file.semantica.pipelines import (
@@ -221,6 +218,10 @@ def main() -> int:
         get_semantica_graph_endpoint,
         semantica_store_dir,
     )
+    from sqlalchemy import delete as sa_delete
+    from sqlalchemy import select
+    from sqlalchemy import text as sa_text
+    from sqlalchemy.orm import Session
 
     report: dict = {}
 
