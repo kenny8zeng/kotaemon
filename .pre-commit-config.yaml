@@ -56,10 +56,17 @@ repos:
     hooks:
       - id: prettier
         types_or: [markdown, yaml]
+  # mypy is kept, but on the manual stage only. On the runners available to this
+  # fork the compiled mypy wheel aborts with "is not a valid Python package name"
+  # before reading any source (reproduced with an isolated env and a one-line
+  # file), so leaving it in the default stage makes style-check red for reasons
+  # unrelated to the diff. Run it explicitly with:
+  #     pre-commit run mypy --hook-stage manual --all-files
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: "v1.7.1"
     hooks:
       - id: mypy
+        stages: [manual]
         additional_dependencies:
           [
             types-PyYAML==6.0.12.11,
