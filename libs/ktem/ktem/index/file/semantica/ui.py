@@ -12,14 +12,12 @@ and leaves every other index untouched.
 
 from __future__ import annotations
 
-
 import gradio as gr
-
 from ktem.index.file.ui import FileIndexPage
 from ktem.settings import SettingItem
 
-from .obie import OntologyError, generate_ontology, validate_ontology
 from .index import SemanticaFileIndex
+from .obie import OntologyError, generate_ontology, validate_ontology
 
 #: Settings owned by this panel. Kept in sync with SemanticaFileIndex.
 OBIE_SETTINGS = (
@@ -85,9 +83,7 @@ class SemanticaIndexPage(FileIndexPage):
 
             with gr.Row():
                 self.obie_primary_btn = gr.Button("生成/校验本体", variant="primary")
-                self.obie_regenerate_btn = gr.Button(
-                    "强制重新生成", variant="secondary"
-                )
+                self.obie_regenerate_btn = gr.Button("强制重新生成", variant="secondary")
 
             self.obie_status = gr.Markdown("")
 

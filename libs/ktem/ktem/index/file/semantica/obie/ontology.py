@@ -173,9 +173,7 @@ def _endpoint() -> tuple[str, str, str]:
         if not value
     ]
     if missing:
-        raise OntologyGenerationError(
-            "本体生成需要配置模型服务，缺少：" + ", ".join(missing)
-        )
+        raise OntologyGenerationError("本体生成需要配置模型服务，缺少：" + ", ".join(missing))
     return base, key, model
 
 
@@ -242,8 +240,7 @@ def _parse_json_object(text: str) -> dict:
             return best
 
     raise OntologyGenerationError(
-        "模型没有返回可用的 JSON 本体。请重试，或在「本体生成 Prompt」里更明确地"
-        "要求“只输出 JSON、不要任何解释文字”。"
+        "模型没有返回可用的 JSON 本体。请重试，或在「本体生成 Prompt」里更明确地" "要求“只输出 JSON、不要任何解释文字”。"
     )
 
 
@@ -268,9 +265,7 @@ def _call_chat(prompt: str, timeout: float) -> str:
             timeout=timeout,
         )
     except Exception as exc:  # noqa: BLE001 - network errors are user-facing here
-        raise OntologyGenerationError(
-            f"调用模型服务失败：{type(exc).__name__}"
-        ) from exc
+        raise OntologyGenerationError(f"调用模型服务失败：{type(exc).__name__}") from exc
 
     if response.status_code != 200:
         raise OntologyGenerationError(
@@ -426,8 +421,6 @@ def validate_ontology(ontology: Any) -> List[str]:
         issues.append(f"本体无法被抽取器加载：{type(exc).__name__}: {exc}")
 
     if not ontology.get("competency_questions"):
-        issues.append(
-            "建议补充能力问题（competency_questions）——它同时是本体覆盖度的验收标准。"
-        )
+        issues.append("建议补充能力问题（competency_questions）——它同时是本体覆盖度的验收标准。")
 
     return issues

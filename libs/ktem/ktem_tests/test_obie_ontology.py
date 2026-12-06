@@ -11,7 +11,6 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from ktem.index.file.semantica.obie.ontology import (
     DEFAULT_ONTOLOGY_PROMPT,
     SCENARIO_PLACEHOLDER,
@@ -186,9 +185,7 @@ def test_generate_strips_markdown_code_fence():
 def test_generate_reports_unparseable_output():
     response = MagicMock()
     response.status_code = 200
-    response.json.return_value = {
-        "choices": [{"message": {"content": "抱歉，我无法完成"}}]
-    }
+    response.json.return_value = {"choices": [{"message": {"content": "抱歉，我无法完成"}}]}
     with patch("requests.post", return_value=response):
         with pytest.raises(OntologyGenerationError, match="没有返回可用"):
             generate_ontology(SCENARIO)
@@ -239,7 +236,6 @@ def test_admin_settings_expose_obie_keys_with_multiline_widgets():
 
 def test_render_setting_item_passes_lines_but_not_owned_kwargs():
     import gradio as gr
-
     from ktem.pages.settings import render_setting_item
     from ktem.settings import SettingItem
 

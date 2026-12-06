@@ -44,10 +44,7 @@ class SemanticaFileIndex(FileIndex):
                     "name": "启用本体抽取（OBIE）",
                     "value": False,
                     "component": "checkbox",
-                    "info": (
-                        "开启后，导入的文档会按下面定义的本体自动抽取实体与关系，"
-                        "结果写入知识图谱；向量检索不受影响。"
-                    ),
+                    "info": ("开启后，导入的文档会按下面定义的本体自动抽取实体与关系，" "结果写入知识图谱；向量检索不受影响。"),
                 },
                 "obie_business_scenario": {
                     "name": "业务场景说明",
@@ -75,10 +72,7 @@ class SemanticaFileIndex(FileIndex):
                     "name": "本体定义（JSON，可人工修改）",
                     "value": "",
                     "component": "text",
-                    "info": (
-                        "由业务场景生成，或直接粘贴。非空时以这里的定义为准。"
-                        "可人工审阅修改后粘回——这通常比重新生成更可靠。"
-                    ),
+                    "info": ("由业务场景生成，或直接粘贴。非空时以这里的定义为准。" "可人工审阅修改后粘回——这通常比重新生成更可靠。"),
                     "metadata": {"lines": 12},
                 },
             }
