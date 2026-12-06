@@ -34,6 +34,22 @@ gr_cls_choices = {
 }
 
 
+#: Widget options a setting may request through ``SettingItem.metadata``.
+#: Deliberately narrow: a setting declares how its widget looks, not what it is
+#: (label/value/interactive stay owned by render_setting_item).
+_PASSTHROUGH_WIDGET_KWARGS = frozenset(
+    {
+        "lines",  # gr.Textbox: multi-line height
+        "max_lines",
+        "placeholder",
+        "info",
+        "type",  # gr.Textbox: "text" | "password"
+        "show_label",
+        "precision",  # gr.Number
+    }
+)
+
+
 def render_setting_item(setting_item, value):
     """Render the setting component into corresponding Gradio UI component"""
     kwargs = {
@@ -41,6 +57,14 @@ def render_setting_item(setting_item, value):
         "value": value,
         "interactive": True,
     }
+
+    # Pass through widget options declared by the setting (e.g. ``lines`` to get
+    # a multi-line Textbox). Only keys in the allowlist are honoured, and never
+    # the ones this function owns: a setting must not be able to change its own
+    # label/value or make itself non-interactive.
+    for key, option_value in (setting_item.metadata or {}).items():
+        if key in _PASSTHROUGH_WIDGET_KWARGS and key not in kwargs:
+            kwargs[key] = option_value
 
     if setting_item.component in gr_cls_single_value:
         return gr_cls_single_value[setting_item.component](**kwargs)

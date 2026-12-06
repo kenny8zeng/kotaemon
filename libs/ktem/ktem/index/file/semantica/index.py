@@ -34,10 +34,70 @@ class SemanticaFileIndex(FileIndex):
         # remove embedding from admin settings: the semantica vector leg owns
         # embedding (fixed local model), the kotaemon pool is not consulted
         admin_settings.pop("embedding")
+
+        # Ontology-based extraction (OBIE). Off by default: turning it on starts
+        # an LLM-backed extraction pass over imported documents, which is a cost
+        # and a behaviour change the operator should opt into.
+        admin_settings.update(
+            {
+                "obie_enabled": {
+                    "name": "启用本体抽取（OBIE）",
+                    "value": False,
+                    "component": "checkbox",
+                    "info": (
+                        "开启后，导入的文档会按下面定义的本体自动抽取实体与关系，"
+                        "结果写入知识图谱；向量检索不受影响。"
+                    ),
+                },
+                "obie_business_scenario": {
+                    "name": "业务场景说明",
+                    "value": "",
+                    "component": "text",
+                    "info": (
+                        "用日常语言描述业务是什么、客户会问哪些问题。"
+                        "这段文字会被用来生成本体，请写具体（业务领域、关键实体、"
+                        "关心的问题），不要写成宣传语。"
+                    ),
+                    "metadata": {"lines": 10},
+                },
+                "obie_ontology_prompt": {
+                    "name": "本体生成 Prompt（留空使用默认）",
+                    "value": "",
+                    "component": "text",
+                    "info": (
+                        "留空则使用内置默认 Prompt。自定义时可用 "
+                        "{business_scenario} 占位符引用上面的业务场景说明；"
+                        "不写占位符时，场景说明会追加在末尾。"
+                    ),
+                    "metadata": {"lines": 8},
+                },
+                "obie_ontology": {
+                    "name": "本体定义（JSON，可人工修改）",
+                    "value": "",
+                    "component": "text",
+                    "info": (
+                        "由业务场景生成，或直接粘贴。非空时以这里的定义为准。"
+                        "可人工审阅修改后粘回——这通常比重新生成更可靠。"
+                    ),
+                    "metadata": {"lines": 12},
+                },
+            }
+        )
         return admin_settings
 
     def _setup_indexing_cls(self):
         self._indexing_pipeline_cls = SemanticaIndexingPipeline
+
+    def _setup_file_index_ui_cls(self):
+        """Use the Semantica page so the ontology panel is present.
+
+        Overridden here rather than registered through ``FILE_INDEX_UI`` in
+        flowsettings: that setting is global to every file index, and the
+        ontology panel only makes sense for this collection.
+        """
+        from .ui import SemanticaIndexPage
+
+        self._index_ui_cls = SemanticaIndexPage
 
     def _setup_retriever_cls(self):
         self._retriever_pipeline_cls = [SemanticaRetrievalPipeline]
