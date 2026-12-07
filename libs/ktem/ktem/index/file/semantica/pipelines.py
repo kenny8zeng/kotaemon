@@ -359,8 +359,6 @@ def _get_vector_store(store_path: str):
                 "--python .semantica-venv/bin/python 'semantica==0.7.0' faiss-cpu"
             )
 
-        from semantica.vector_store import VectorStore
-
         embedder, dimension = _build_embedder()
         stored_dimension = _persisted_embedding_dimension(store_path)
         if stored_dimension is not None and stored_dimension != dimension:
@@ -374,7 +372,7 @@ def _get_vector_store(store_path: str):
                 dimension,
             )
             stored_dimension = None
-        vector_store = VectorStore(backend="faiss", config={"dimension": dimension})
+        vector_store = _construct_vector_store(dimension, embedder)
         if stored_dimension == dimension:
             vector_store.load(store_path)
         vector_store.embedder = embedder
@@ -382,6 +380,30 @@ def _get_vector_store(store_path: str):
 
         _semantica_stores[store_path] = vector_store
         return vector_store
+
+
+def _construct_vector_store(dimension: int, embedder):
+    """Build a semantica VectorStore without paying for its default embedder.
+
+    ``VectorStore.__init__`` unconditionally constructs its own
+    ``EmbeddingGenerator()``, whose default is FastEmbed's bge-small-en-v1.5.
+    In an offline container that is ~39s of download retries (3+9+27) before it
+    gives up and falls back, and the result is discarded one line later when the
+    caller assigns the embedder it actually wants. The first query of every
+    process paid that cost.
+
+    Substituting the generator for the duration of the constructor is the only
+    seam semantica exposes: the embedder is a public attribute, but it is only
+    assigned after the expensive default has already been built.
+    """
+    from semantica.vector_store import vector_store as vsv
+
+    original = vsv.EmbeddingGenerator
+    vsv.EmbeddingGenerator = lambda *args, **kwargs: embedder
+    try:
+        return vsv.VectorStore(backend="faiss", config={"dimension": dimension})
+    finally:
+        vsv.EmbeddingGenerator = original
 
 
 def _verified_vector_store(store_path: str):

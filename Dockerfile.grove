@@ -55,6 +55,24 @@ ENV UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX}
 
 RUN pip install --no-cache-dir --index-url "$UV_DEFAULT_INDEX" "uv"
 
+# NLTK data baked in. llama_index's splitters import nltk at first use, and
+# nltk's downloader has no timeout: in a container without this data, indexing
+# hangs on a network read instead of failing (observed: a seed run sat for
+# minutes with an idle CPU). The upstream kotaemon image fetches the same set;
+# Grove's Dockerfile had dropped that step.
+#
+# NLTK_DATA_BASE is a build arg because raw.githubusercontent.com is not
+# reachable from every network here; point it at a proxy or an internal mirror.
+ARG NLTK_DATA_BASE=https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages
+RUN set -eux; \
+    for pkg in tokenizers/punkt tokenizers/punkt_tab corpora/stopwords; do \
+        mkdir -p "/usr/share/nltk_data/$(dirname "$pkg")"; \
+        curl -fsSL "$NLTK_DATA_BASE/$pkg.zip" -o /tmp/nltk.zip; \
+        unzip -qo /tmp/nltk.zip -d /usr/share/nltk_data; \
+        rm -f /tmp/nltk.zip; \
+    done; \
+    test -d /usr/share/nltk_data/tokenizers/punkt
+
 COPY . /app
 COPY .env.example /app/.env
 
