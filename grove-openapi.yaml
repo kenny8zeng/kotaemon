@@ -1486,7 +1486,7 @@ components:
           additionalProperties:
             type: string
           examples:
-            - {"collection": "kh_index_2"}
+            - { "collection": "kh_index_2" }
       additionalProperties: false
 
     SearchInclude:
@@ -1615,7 +1615,7 @@ components:
             if `include.metadata` was false. Treat unknown keys as advisory.
           additionalProperties: true
           examples:
-            - {"collection": "kh_index_2"}
+            - { "collection": "kh_index_2" }
         vector:
           type: [array, "null"]
           description: "Stored embedding; null unless `include.vectors` was true."
@@ -1716,7 +1716,10 @@ components:
             The synthesised answer, in the response language. When
             `grounded` is false this is an explanation that the knowledge base
             does not cover the question.
-          examples: ["保外维修先检测后报价，检测费 50 元；若接受报价，检测费折抵维修费。"]
+          examples:
+            [
+              "保外维修先检测后报价，检测费 50 元；若接受报价，检测费折抵维修费。",
+            ]
         citations:
           type: array
           description: |
@@ -1977,7 +1980,12 @@ components:
             type: string
             enum: ["ok", "degraded", "error", "disabled"]
           examples:
-            - {"qdrant": "ok", "falkordb": "ok", "embedding": "ok", "reranker": "degraded"}
+            - {
+                "qdrant": "ok",
+                "falkordb": "ok",
+                "embedding": "ok",
+                "reranker": "degraded",
+              }
     ErrorEnvelope:
       type: object
       description: |
@@ -2013,7 +2021,8 @@ components:
             message:
               type: string
               description: Human-readable explanation. Not stable; do not parse.
-              examples: ["知识库正在按新的 embedding 模型重建，预计 8 分钟后可用。"]
+              examples:
+                ["知识库正在按新的 embedding 模型重建，预计 8 分钟后可用。"]
             request_id:
               type: string
               description: |
@@ -2034,6 +2043,6 @@ components:
                 Shape varies by code; absent when there is nothing to add.
               additionalProperties: true
               examples:
-                - {"field": "top_k", "max": 50}
+                - { "field": "top_k", "max": 50 }
           additionalProperties: false
       additionalProperties: false
