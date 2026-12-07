@@ -33,12 +33,24 @@ jobs:
       # the job log only shows the summary, and a single step makes it impossible
       # to tell which hook failed without write access to download logs. One step
       # per hook names the culprit directly.
-      - name: pre-commit (file hygiene)
-        run: >
-          pre-commit run --all-files --show-diff-on-failure
-          check-yaml check-toml end-of-file-fixer trailing-whitespace
-          mixed-line-ending detect-aws-credentials detect-private-key
-          check-added-large-files debug-statements
+      - name: pre-commit (check-yaml)
+        run: pre-commit run --all-files --show-diff-on-failure check-yaml
+      - name: pre-commit (check-toml)
+        run: pre-commit run --all-files --show-diff-on-failure check-toml
+      - name: pre-commit (end-of-file-fixer)
+        run: pre-commit run --all-files --show-diff-on-failure end-of-file-fixer
+      - name: pre-commit (trailing-whitespace)
+        run: pre-commit run --all-files --show-diff-on-failure trailing-whitespace
+      - name: pre-commit (mixed-line-ending)
+        run: pre-commit run --all-files --show-diff-on-failure mixed-line-ending
+      - name: pre-commit (detect-aws-credentials)
+        run: pre-commit run --all-files --show-diff-on-failure detect-aws-credentials
+      - name: pre-commit (detect-private-key)
+        run: pre-commit run --all-files --show-diff-on-failure detect-private-key
+      - name: pre-commit (check-added-large-files)
+        run: pre-commit run --all-files --show-diff-on-failure check-added-large-files
+      - name: pre-commit (debug-statements)
+        run: pre-commit run --all-files --show-diff-on-failure debug-statements
       - name: pre-commit (black)
         run: pre-commit run --all-files --show-diff-on-failure black
       - name: pre-commit (isort)
