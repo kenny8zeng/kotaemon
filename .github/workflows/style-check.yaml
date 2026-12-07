@@ -29,17 +29,25 @@ jobs:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
           restore-keys: pre-commit-
-      - name: Run pre-commit
-        run: pre-commit run --all-files --show-diff-on-failure --verbose
-      # The job log is only visible to people with write access, and a failing
-      # hook prints its diff there. Upload it so a red run can be diagnosed from
-      # the run page without guessing.
-      - name: Upload the pre-commit log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pre-commit-log
-          path: |
-            ~/.cache/pre-commit/pre-commit.log
-            ~/.cache/pre-commit/*/py_env-*/bin/../..
-          retention-days: 3
+      # Each hook runs as its own step on purpose: when pre-commit exits non-zero
+      # the job log only shows the summary, and a single step makes it impossible
+      # to tell which hook failed without write access to download logs. One step
+      # per hook names the culprit directly.
+      - name: pre-commit (file hygiene)
+        run: >
+          pre-commit run --all-files --show-diff-on-failure
+          check-yaml check-toml end-of-file-fixer trailing-whitespace
+          mixed-line-ending detect-aws-credentials detect-private-key
+          check-added-large-files debug-statements
+      - name: pre-commit (black)
+        run: pre-commit run --all-files --show-diff-on-failure black
+      - name: pre-commit (isort)
+        run: pre-commit run --all-files --show-diff-on-failure isort
+      - name: pre-commit (flake8)
+        run: pre-commit run --all-files --show-diff-on-failure flake8
+      - name: pre-commit (autoflake)
+        run: pre-commit run --all-files --show-diff-on-failure autoflake
+      - name: pre-commit (prettier)
+        run: pre-commit run --all-files --show-diff-on-failure prettier
+      - name: pre-commit (codespell)
+        run: pre-commit run --all-files --show-diff-on-failure codespell
