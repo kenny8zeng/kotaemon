@@ -31,3 +31,15 @@ jobs:
           restore-keys: pre-commit-
       - name: Run pre-commit
         run: pre-commit run --all-files --show-diff-on-failure --verbose
+      # The job log is only visible to people with write access, and a failing
+      # hook prints its diff there. Upload it so a red run can be diagnosed from
+      # the run page without guessing.
+      - name: Upload the pre-commit log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pre-commit-log
+          path: |
+            ~/.cache/pre-commit/pre-commit.log
+            ~/.cache/pre-commit/*/py_env-*/bin/../..
+          retention-days: 3
