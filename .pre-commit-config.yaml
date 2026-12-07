@@ -39,7 +39,11 @@ repos:
       - id: flake8
         args: ["--max-line-length", "88", "--extend-ignore", "E203"]
   - repo: https://github.com/myint/autoflake
-    rev: v1.4
+    # v1.4 imports distutils, which Python 3.12 removed. style-check runs on 3.12
+    # (the repo targets it now), so the hook could not start at all. v2 is the
+    # first line that works without distutils and has the same CLI for the flags
+    # used below.
+    rev: v2.3.1
     hooks:
       - id: autoflake
         additional_dependencies: [setuptools]
