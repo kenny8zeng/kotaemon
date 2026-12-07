@@ -674,10 +674,7 @@ def _description(row: IndexRow) -> Optional[str]:
 
 def _access_notes(vectors: VectorLegFacts, graph_enabled: bool) -> Optional[str]:
     if vectors.backend == "faiss":
-        return (
-            "向量在 Grove 进程内的 faiss 文件里，没有可直连的端点；"
-            "向量检索只能走 Grove 的 /search、/chat。"
-        )
+        return "向量在 Grove 进程内的 faiss 文件里，没有可直连的端点；" "向量检索只能走 Grove 的 /search、/chat。"
     if not graph_enabled:
         return "图腿本库未启用，graph 查询返回空。"
     return None

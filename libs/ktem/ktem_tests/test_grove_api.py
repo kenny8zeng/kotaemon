@@ -584,9 +584,7 @@ def test_search_answers_503_when_the_kb_holds_no_vectors(client, service, settin
 
 
 def test_chat_returns_a_grounded_answer_with_citations(client):
-    response = client.post(
-        "/kbs/2/chat", headers=_auth(), json={"query": "保外维修怎么收费？"}
-    )
+    response = client.post("/kbs/2/chat", headers=_auth(), json={"query": "保外维修怎么收费？"})
 
     assert response.status_code == 200
     body = response.json()
@@ -600,9 +598,7 @@ def test_chat_returns_a_grounded_answer_with_citations(client):
 def test_chat_marks_an_unsupported_question_as_not_grounded(client, service):
     service.answer = "NO_ANSWER"
 
-    body = client.post(
-        "/kbs/2/chat", headers=_auth(), json={"query": "火星有多远？"}
-    ).json()
+    body = client.post("/kbs/2/chat", headers=_auth(), json={"query": "火星有多远？"}).json()
 
     assert body["grounded"] is False
     assert body["citations"] == []
@@ -627,9 +623,7 @@ def test_chat_includes_context_only_when_asked(client, service):
 def test_chat_drops_citation_markers_past_the_evidence(client, service):
     service.answer = "答案引用了一个不存在的来源 [9]。"
 
-    body = client.post(
-        "/kbs/2/chat", headers=_auth(), json={"query": "保修多久？"}
-    ).json()
+    body = client.post("/kbs/2/chat", headers=_auth(), json={"query": "保修多久？"}).json()
 
     # The out-of-range marker cannot become a citation, and with no usable
     # marker the evidence set stands as the provenance.
@@ -803,9 +797,7 @@ def test_turtle_round_trip_survives_class_names_with_no_ascii():
             {"name": "时限", "label": "时限"},
             {"name": "运费", "label": "运费"},
         ],
-        "properties": [
-            {"name": "受时限约束", "domain": ["退货申请"], "range": ["时限"]}
-        ],
+        "properties": [{"name": "受时限约束", "domain": ["退货申请"], "range": ["时限"]}],
     }
 
     document = ontology_serializer.normalize_ontology(ontology)

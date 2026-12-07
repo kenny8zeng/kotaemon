@@ -332,8 +332,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     spec_path: Optional[Path] = args.spec
     if spec_path is None:
         candidate = Path(
-            "/root/workspace/业务说明/品牌-HayekAI/基础研发/Grove/接口规范/"
-            "grove-openapi.yaml"
+            "/root/workspace/业务说明/品牌-HayekAI/基础研发/Grove/接口规范/" "grove-openapi.yaml"
         )
         spec_path = candidate if candidate.is_file() else None
 
