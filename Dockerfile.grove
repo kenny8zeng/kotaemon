@@ -64,14 +64,20 @@ RUN pip install --no-cache-dir --index-url "$UV_DEFAULT_INDEX" "uv"
 # NLTK_DATA_BASE is a build arg because raw.githubusercontent.com is not
 # reachable from every network here; point it at a proxy or an internal mirror.
 ARG NLTK_DATA_BASE=https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages
+# Each archive expands to a directory named after the package (``punkt/``), so
+# it has to be unpacked into its category directory (``tokenizers/``), not into
+# the data root -- nltk looks for ``<root>/<category>/<package>``.
 RUN set -eux; \
     for pkg in tokenizers/punkt tokenizers/punkt_tab corpora/stopwords; do \
-        mkdir -p "/usr/share/nltk_data/$(dirname "$pkg")"; \
+        category="$(dirname "$pkg")"; \
+        mkdir -p "/usr/share/nltk_data/$category"; \
         curl -fsSL "$NLTK_DATA_BASE/$pkg.zip" -o /tmp/nltk.zip; \
-        unzip -qo /tmp/nltk.zip -d /usr/share/nltk_data; \
+        unzip -qo /tmp/nltk.zip -d "/usr/share/nltk_data/$category"; \
         rm -f /tmp/nltk.zip; \
     done; \
-    test -d /usr/share/nltk_data/tokenizers/punkt
+    test -d /usr/share/nltk_data/tokenizers/punkt; \
+    test -d /usr/share/nltk_data/tokenizers/punkt_tab; \
+    test -d /usr/share/nltk_data/corpora/stopwords
 
 COPY . /app
 COPY .env.example /app/.env
