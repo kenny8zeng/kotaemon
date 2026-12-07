@@ -486,3 +486,4 @@ gradio_tmp/
 # result under tmp/grove-svc/).
 grove.env
 tmp/
+node_modules

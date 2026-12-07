@@ -303,9 +303,11 @@ SCHEMAS: dict[str, ObjectSpec] = {
             "max_top_k": _S.integer(minimum=1),
             "max_query_length": _S.integer(minimum=1),
             "rerank": _S.ref("RerankCapability"),
-            "supported_filters": _S.array_scalar(
-                _STRING, enum=("file_ids", "metadata")
-            ),
+            # Only what descriptor.SUPPORTED_FILTERS actually reports. The
+            # request schema defines `metadata` too, but no implementation
+            # honours it, so advertising it here would tell callers to send a
+            # filter that is then refused.
+            "supported_filters": _S.array_scalar(_STRING, enum=("file_ids",)),
         },
         required=(
             "modes",
