@@ -191,6 +191,13 @@ def semantica_store_dir(collection_name: str) -> str:
         getattr(flowsettings, "KH_USER_DATA_DIR", None)
         or Path(getattr(flowsettings, "KH_APP_DATA_DIR", ".")) / "user_data"
     )
+    # A caller may pass the collection name with the provider suffix already
+    # applied (the API's descriptor reports ``vectors.collection`` in that form).
+    # Appending a second suffix produced ``...--api-<model>--api-<model>``, which
+    # opened a brand-new empty store on every read: no vectors, and the default
+    # embedder tried to load instead of the configured one.
+    if "--" in collection_name:
+        return str(Path(user_data_dir) / "semantica" / collection_name)
     base = Path(user_data_dir) / "semantica" / collection_name
     provider = grove_embedding_provider()
     if provider == "local":

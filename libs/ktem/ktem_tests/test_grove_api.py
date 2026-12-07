@@ -1,0 +1,1181 @@
+"""Tests for the Grove knowledge-base API (``ktem.api``).
+
+Nothing here talks to a real Qdrant, FalkorDB or model: the store reads live in
+``KnowledgeBaseService`` and the HTTP layer lives in ``ktem.api.server``, so a
+fake service drives every endpoint and a fake SQLite database backs the parts
+that read the index rows for real. That makes the suite a check of *this code*
+(auth, error codes, ETag handling, request validation, ontology serialisation)
+rather than a check of whether a container happens to be up.
+
+The one thing faked per test and not globally is the index database file: the
+descriptor reads and the version-counter write are exercised against a real
+SQLite file, because "the counter only moves when the content moves" is a claim
+about that write.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Optional
+
+import pytest
+from fastapi.testclient import TestClient
+from ktem.api import GroveApiSettings, GroveError, create_app
+from ktem.api import ontology as ontology_serializer
+from ktem.api.descriptor import (
+    DEFAULT_TOP_K,
+    MAX_TOP_K,
+    SUPPORTED_FILTERS,
+    build_descriptor,
+    summarize,
+)
+from ktem.api.errors import (
+    ERROR_CODES,
+    HTTP_STATUS_FOR_CODE,
+    RETRYABLE_CODES,
+    error_payload,
+    error_response,
+)
+from ktem.api.schema import SCHEMAS, validate_payload
+from ktem.api.service import Evidence, KnowledgeBaseService
+
+API_KEY = "test-key-not-a-real-secret-0123456789"
+
+#: Two classes with Chinese labels and ASCII names: the shape that made
+#: Semantica's ``to_owl()`` collapse three classes onto one IRI.
+ONTOLOGY = {
+    "name": "AftersalesPolicy",
+    "base_uri": "https://grove.example.org/ontology/aftersales/",
+    "version": "2026-11-30",
+    "classes": [
+        {"name": "ReturnRequest", "label": "退货申请", "comment": "客户提交的退货请求"},
+        {"name": "TimeWindow", "label": "时限"},
+        {"name": "ShippingFee", "label": "运费"},
+    ],
+    "properties": [
+        {
+            "name": "hasReturnWindow",
+            "label": "退货期限",
+            "domain": ["ReturnRequest"],
+            "range": ["TimeWindow"],
+        },
+        {
+            "name": "chargesFee",
+            "label": "收取运费",
+            "domain": ["ReturnRequest"],
+            "range": ["ShippingFee"],
+        },
+        {
+            "name": "windowDays",
+            "label": "天数",
+            "domain": ["TimeWindow"],
+            "range": ["xsd:integer"],
+        },
+    ],
+    "competency_questions": ["退货的运费由谁承担？"],
+}
+
+
+# ---------------------------------------------------------------------------
+# fakes
+# ---------------------------------------------------------------------------
+
+
+class _FakeService(KnowledgeBaseService):
+    """Service double: no store reads, no retrieval, no model call.
+
+    Overrides only the three seams that would touch the outside world; every
+    validation, gating and serialisation path stays the real implementation, so
+    a test that passes here is a test about the service's own logic.
+    """
+
+    def __init__(self, settings: GroveApiSettings):
+        super().__init__(settings)
+        self.descriptors: dict[str, Any] = {}
+        self.evidence: list[Evidence] = []
+        self.answer = "保外维修先检测后报价，检测费 50 元 [1]。"
+        self.errors: dict[str, GroveError] = {}
+        self.searches: list[dict[str, Any]] = []
+        self.health_result: tuple[dict[str, Any], int] = (
+            {
+                "status": "ok",
+                "version": "test",
+                "checks": {"qdrant": "ok", "falkordb": "ok", "ontology": "ok"},
+            },
+            200,
+        )
+
+    # -- seams ---------------------------------------------------------
+
+    def descriptor(self, kb_id: str):
+        if kb_id in self.errors:
+            raise self.errors[kb_id]
+        if kb_id not in self.descriptors:
+            raise GroveError("not_found", "knowledge base not found")
+        return self.descriptors[kb_id]
+
+    def scoped_ids(self):
+        """The deployment's knowledge bases, standing in for the index database."""
+        return list(self.descriptors)
+
+    def _retrieve(self, descriptor, options):
+        self.searches.append({"kb_id": descriptor.kb_id, **options})
+        return list(self.evidence)
+
+    def _generate_answer(self, query, evidence, answer_options):
+        return self.answer
+
+    def health(self):
+        return self.health_result
+
+
+def _descriptor_stub(
+    settings: GroveApiSettings,
+    kb_id: str = "2",
+    *,
+    state: str = "ready",
+    point_count: int = 42,
+    version: int = 7,
+    backend: str = "faiss",
+    rerank: bool = True,
+    ontology: Optional[dict] = None,
+    graph_enabled: bool = True,
+):
+    """A ``Descriptor`` with the shape ``build_descriptor`` produces.
+
+    Built by hand rather than by running ``build_descriptor`` so a test can pin
+    a state (rebuilding, degraded) without setting up a store that produces it.
+    """
+    from ktem.api.descriptor import Descriptor
+    from ktem.api.index_store import IndexRow, VectorLegFacts
+
+    idex = IndexRow(
+        kb_id=kb_id,
+        name=f"知识库 {kb_id}",
+        index_type="ktem.index.file.semantica.SemanticaFileIndex",
+        config={
+            "grove_rebuilding": state == "rebuilding",
+            "obie_ontology": (
+                json.dumps(ontology, ensure_ascii=False) if ontology else None
+            ),
+            "obie_ontology_updated_at": "2026-11-30T16:20:00+08:00",
+        },
+    )
+    vectors = VectorLegFacts(
+        backend=backend,
+        endpoint=None,
+        collection=f"kh_index_{kb_id}",
+        dimension=512,
+        distance="cosine",
+        point_count=point_count,
+    )
+    ontology_block: dict[str, Any] = {
+        "enabled": False,
+        "current_version_id": None,
+        "version_label": None,
+        "definition_url": None,
+        "formats": [],
+        "class_count": 0,
+        "property_count": 0,
+        "updated_at": None,
+    }
+    if ontology is not None:
+        normalized = ontology_serializer.normalize_ontology(ontology)
+        ontology_block = {
+            "enabled": True,
+            "current_version_id": ontology_serializer.ontology_digest(ontology),
+            "version_label": normalized.version,
+            "definition_url": (
+                f"/kbs/{kb_id}/ontology/versions/"
+                f"{ontology_serializer.ontology_digest(ontology)}"
+            ),
+            "formats": ontology_serializer.available_formats(),
+            "class_count": normalized.class_count,
+            "property_count": normalized.property_count,
+            "updated_at": "2026-11-30T16:20:00+08:00",
+        }
+    body = {
+        "schema_version": "1",
+        "kb_id": kb_id,
+        "name": idex.name,
+        "description": "退货、保修、物流口径",
+        "created_at": "2026-11-20T08:12:44+08:00",
+        "updated_at": "2026-12-04T10:31:02+08:00",
+        "version": version,
+        "etag": f'W/"kb-{kb_id}-v{version}-9f3a1c"',
+        "state": state,
+        "state_reason": None if state == "ready" else "test fixture",
+        "embedding": {"provider": "local", "model": "BAAI/bge-small-zh-v1.5"},
+        "vectors": {
+            "backend": vectors.backend,
+            "endpoint": vectors.endpoint,
+            "collection": vectors.collection,
+            "dimension": vectors.dimension,
+            "distance": vectors.distance,
+            "point_count": vectors.point_count,
+        },
+        "graph": {
+            "enabled": graph_enabled,
+            "backend": "falkordb" if graph_enabled else None,
+            "endpoint": (
+                {"host": "falkordb", "port": 6379, "tls": False, "username": None}
+                if graph_enabled
+                else None
+            ),
+            "graph_name": vectors.collection if graph_enabled else None,
+            "node_label": "GroveChunk" if graph_enabled else None,
+            "schema_version": "grove-chunk-1" if graph_enabled else None,
+            "node_count": 42 if graph_enabled else 0,
+        },
+        "ontology": ontology_block,
+        "retrieval": {
+            "modes": ["vector", "vector_rerank"] if rerank else ["vector"],
+            "default_mode": "vector_rerank" if rerank else "vector",
+            "default_top_k": DEFAULT_TOP_K,
+            "max_top_k": MAX_TOP_K,
+            "max_query_length": 2000,
+            "rerank": (
+                {"enabled": True, "backend": "onnx", "model": "bge-reranker-base"}
+                if rerank
+                else {"enabled": False, "backend": None, "model": None}
+            ),
+            "supported_filters": list(SUPPORTED_FILTERS),
+        },
+        "access": {
+            "direct_access_allowed": settings.allow_direct_access,
+            "credential": "none",
+            "granted_legs": ["graph"],
+            "notes": None,
+        },
+    }
+    return Descriptor(
+        kb_id=kb_id,
+        body=body,
+        index=idex,
+        vectors=vectors,
+        state=state,
+        state_reason=None,
+        version=version,
+        etag=body["etag"],
+    )
+
+
+def _evidence(count: int = 2) -> list[Evidence]:
+    return [
+        Evidence(
+            chunk_id=f"vec_{position}",
+            score=round(0.9 - position * 0.1, 3),
+            file_id=f"file-{position}",
+            file_name=f"0{position}-售后维修示例.md",
+            page_label="",
+            text=f"第 {position} 段正文：保外维修先检测后报价。",
+            metadata={"collection": "kh_index_2", "chunk_id": f"vec_{position}"},
+        )
+        for position in range(1, count + 1)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def settings() -> GroveApiSettings:
+    return GroveApiSettings(
+        api_key=API_KEY,
+        kb_scope=("2", "5"),
+        qdrant_url="http://qdrant.test:6333",
+        graph_host="falkordb.test",
+        graph_port=6379,
+        chat_api_base="http://model.test/v1",
+        chat_api_key="chat-key-not-a-real-secret-0123456789",
+        chat_model="qwen3.8-27b",
+        validate_responses=True,
+    )
+
+
+@pytest.fixture
+def service(settings: GroveApiSettings) -> _FakeService:
+    fake = _FakeService(settings)
+    fake.descriptors["2"] = _descriptor_stub(settings, "2", ontology=ONTOLOGY)
+    fake.descriptors["5"] = _descriptor_stub(
+        settings, "5", backend="qdrant", graph_enabled=False
+    )
+    fake.evidence = _evidence()
+    return fake
+
+
+@pytest.fixture
+def client(settings: GroveApiSettings, service: _FakeService) -> TestClient:
+    return TestClient(create_app(settings, service, validate_responses=True))
+
+
+def _auth(token: str = API_KEY) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+# ---------------------------------------------------------------------------
+# authentication and scope
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": "Bearer wrong-token-but-long-enough"},
+        {"Authorization": "Basic dXNlcjpwYXNz"},
+        {"Authorization": API_KEY},
+    ],
+)
+def test_missing_or_wrong_token_is_401_with_error_envelope(client, headers):
+    response = client.get("/kbs", headers=headers)
+
+    assert response.status_code == 401
+    payload = response.json()
+    assert payload["error"]["code"] == "unauthorized"
+    assert payload["error"]["request_id"].startswith("req_")
+    assert payload["error"]["retry_after_seconds"] is None
+
+
+def test_scope_hides_existence_behind_404_not_403(client):
+    """A kb outside the token's scope must be indistinguishable from absent."""
+    out_of_scope = client.get("/kbs/9100", headers=_auth())
+    never_existed = client.get("/kbs/does-not-exist", headers=_auth())
+
+    assert out_of_scope.status_code == 404
+    assert never_existed.status_code == 404
+    assert out_of_scope.json()["error"]["code"] == "not_found"
+    assert (
+        out_of_scope.json()["error"]["message"]
+        == never_existed.json()["error"]["message"]
+    )
+
+
+def test_health_needs_no_token(client, service):
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+# ---------------------------------------------------------------------------
+# GET /kbs
+# ---------------------------------------------------------------------------
+
+
+def test_list_returns_only_scoped_summaries(client):
+    response = client.get("/kbs", headers=_auth())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert [item["kb_id"] for item in payload["items"]] == ["2", "5"]
+    assert payload["next_cursor"] is None
+    assert validate_payload("KbList", payload) == []
+
+
+def test_list_filters_by_state(client, service, settings):
+    service.descriptors["5"] = _descriptor_stub(settings, "5", state="rebuilding")
+
+    response = client.get("/kbs?state=rebuilding", headers=_auth())
+
+    assert [item["kb_id"] for item in response.json()["items"]] == ["5"]
+
+
+def test_list_paginates_with_an_opaque_cursor(client):
+    first = client.get("/kbs?limit=1", headers=_auth()).json()
+    assert [item["kb_id"] for item in first["items"]] == ["2"]
+    assert first["next_cursor"]
+
+    second = client.get(
+        f"/kbs?limit=1&cursor={first['next_cursor']}", headers=_auth()
+    ).json()
+    assert [item["kb_id"] for item in second["items"]] == ["5"]
+    assert second["next_cursor"] is None
+
+
+def test_malformed_cursor_is_invalid_request(client):
+    response = client.get("/kbs?cursor=not-a-cursor", headers=_auth())
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+# ---------------------------------------------------------------------------
+# GET /kbs/{kb_id} and ETag
+# ---------------------------------------------------------------------------
+
+
+def test_descriptor_matches_the_schema(client):
+    response = client.get("/kbs/2", headers=_auth())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_payload("KbDescriptor", body) == []
+    assert body["etag"] == response.headers["ETag"]
+    assert response.headers["Cache-Control"] == "private, must-revalidate"
+
+
+def test_matching_if_none_match_returns_304_without_body(client):
+    first = client.get("/kbs/2", headers=_auth())
+    etag = first.headers["ETag"]
+
+    second = client.get("/kbs/2", headers={**_auth(), "If-None-Match": etag})
+
+    assert second.status_code == 304
+    assert second.content == b""
+    assert second.headers["ETag"] == etag
+
+
+def test_stale_if_none_match_returns_the_body(client):
+    response = client.get(
+        "/kbs/2", headers={**_auth(), "If-None-Match": 'W/"kb-2-v1-000000"'}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["kb_id"] == "2"
+
+
+def test_weak_validator_from_the_header_matches(client):
+    """``If-None-Match`` may arrive without the ``W/`` prefix."""
+    etag = client.get("/kbs/2", headers=_auth()).headers["ETag"]
+    strong = etag[2:] if etag.startswith("W/") else etag
+
+    response = client.get("/kbs/2", headers={**_auth(), "If-None-Match": strong})
+
+    assert response.status_code == 304
+
+
+def test_faiss_backend_does_not_grant_direct_vector_access(settings, service):
+    """A faiss leg is a local file: path B cannot reach it, so it is not granted."""
+    descriptor = service.descriptors["2"]
+
+    assert descriptor.body["vectors"]["backend"] == "faiss"
+    assert descriptor.body["vectors"]["endpoint"] is None
+    assert "vector" not in descriptor.body["access"]["granted_legs"]
+
+
+# ---------------------------------------------------------------------------
+# POST /kbs/{kb_id}/search
+# ---------------------------------------------------------------------------
+
+
+def test_search_returns_ranked_chunks(client):
+    response = client.post(
+        "/kbs/2/search", headers=_auth(), json={"query": "退货的运费由谁承担？"}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_payload("SearchResponse", body) == []
+    assert [chunk["rank"] for chunk in body["results"]] == [1, 2]
+    assert body["results"][0]["score"] > body["results"][1]["score"]
+    assert body["kb_version"] == 7
+
+
+def test_search_rejects_top_k_above_the_cap(client):
+    response = client.post(
+        "/kbs/2/search", headers=_auth(), json={"query": "x", "top_k": MAX_TOP_K + 1}
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert error["details"]["field"] == "top_k"
+
+
+def test_search_rejects_an_empty_query(client):
+    response = client.post("/kbs/2/search", headers=_auth(), json={"query": "  "})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["details"]["field"] == "query"
+
+
+def test_search_rejects_unknown_request_fields(client):
+    response = client.post(
+        "/kbs/2/search",
+        headers=_auth(),
+        json={"query": "x", "vectors": [0.1, 0.2]},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+def test_search_refuses_include_vectors_instead_of_returning_nulls(client):
+    response = client.post(
+        "/kbs/2/search",
+        headers=_auth(),
+        json={"query": "x", "include": {"vectors": True}},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert error["details"]["field"] == "include.vectors"
+
+
+def test_search_rejects_an_unadvertised_metadata_filter(client):
+    response = client.post(
+        "/kbs/2/search",
+        headers=_auth(),
+        json={"query": "x", "filters": {"metadata": {"collection": "kh_index_2"}}},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert error["details"]["unsupported"] == ["metadata"]
+
+
+def test_search_rejects_a_mode_the_kb_does_not_offer(client, service, settings):
+    service.descriptors["5"] = _descriptor_stub(settings, "5", rerank=False)
+
+    response = client.post(
+        "/kbs/5/search", headers=_auth(), json={"query": "x", "mode": "vector_rerank"}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["details"]["field"] == "mode"
+
+
+def test_search_answers_409_when_expected_version_is_stale(client):
+    response = client.post(
+        "/kbs/2/search", headers=_auth(), json={"query": "x", "expected_version": 3}
+    )
+
+    assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "kb_version_stale"
+    assert error["details"] == {"expected_version": 3, "current_version": 7}
+
+
+def test_search_answers_503_while_rebuilding(client, service, settings):
+    service.descriptors["5"] = _descriptor_stub(
+        settings, "5", state="rebuilding", point_count=10
+    )
+
+    response = client.post("/kbs/5/search", headers=_auth(), json={"query": "x"})
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "kb_rebuilding"
+    assert error["retry_after_seconds"] == 60
+    assert response.headers["Retry-After"] == "60"
+
+
+def test_search_answers_503_when_the_kb_holds_no_vectors(client, service, settings):
+    service.descriptors["5"] = _descriptor_stub(
+        settings, "5", state="degraded", point_count=0
+    )
+
+    response = client.post("/kbs/5/search", headers=_auth(), json={"query": "x"})
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "kb_not_ready"
+
+
+# ---------------------------------------------------------------------------
+# POST /kbs/{kb_id}/chat
+# ---------------------------------------------------------------------------
+
+
+def test_chat_returns_a_grounded_answer_with_citations(client):
+    response = client.post(
+        "/kbs/2/chat", headers=_auth(), json={"query": "保外维修怎么收费？"}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_payload("ChatResponse", body) == []
+    assert body["grounded"] is True
+    assert [citation["index"] for citation in body["citations"]] == [1]
+    assert body["citations"][0]["chunk_id"] == "vec_1"
+    assert body["model"] == "qwen3.8-27b"
+
+
+def test_chat_marks_an_unsupported_question_as_not_grounded(client, service):
+    service.answer = "NO_ANSWER"
+
+    body = client.post(
+        "/kbs/2/chat", headers=_auth(), json={"query": "火星有多远？"}
+    ).json()
+
+    assert body["grounded"] is False
+    assert body["citations"] == []
+    assert "NO_ANSWER" not in body["answer"]
+
+
+def test_chat_includes_context_only_when_asked(client, service):
+    without = client.post(
+        "/kbs/2/chat", headers=_auth(), json={"query": "保修多久？"}
+    ).json()
+    assert without["citations"][0]["text"] is None
+
+    service.answer = "电池保修两年 [1]。"
+    with_context = client.post(
+        "/kbs/2/chat",
+        headers=_auth(),
+        json={"query": "保修多久？", "include_context": True},
+    ).json()
+    assert with_context["citations"][0]["text"]
+
+
+def test_chat_drops_citation_markers_past_the_evidence(client, service):
+    service.answer = "答案引用了一个不存在的来源 [9]。"
+
+    body = client.post(
+        "/kbs/2/chat", headers=_auth(), json={"query": "保修多久？"}
+    ).json()
+
+    # The out-of-range marker cannot become a citation, and with no usable
+    # marker the evidence set stands as the provenance.
+    assert [citation["index"] for citation in body["citations"]] == [1, 2]
+
+
+def test_chat_is_503_when_answer_synthesis_is_not_configured(settings):
+    """Without GROVE_CHAT_*, /chat must say so instead of answering blind."""
+    unconfigured = GroveApiSettings(
+        api_key=API_KEY, qdrant_url="http://q.test:6333", graph_host="g.test"
+    )
+    fake = _FakeService(unconfigured)
+    fake.descriptors["2"] = _descriptor_stub(unconfigured, "2")
+    fake.evidence = _evidence()
+    client = TestClient(create_app(unconfigured, fake))
+
+    response = client.post("/kbs/2/chat", headers=_auth(), json={"query": "x"})
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "upstream_unavailable"
+    assert "GROVE_CHAT_API_BASE" in error["message"]
+    assert "GROVE_CHAT_MODEL" in error["message"]
+
+
+# ---------------------------------------------------------------------------
+# ontology endpoints
+# ---------------------------------------------------------------------------
+
+
+def test_ontology_versions_lists_the_current_version(client):
+    response = client.get("/kbs/2/ontology/versions", headers=_auth())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_payload("OntologyVersionList", body) == []
+    assert len(body["items"]) == 1
+    item = body["items"][0]
+    assert item["is_current"] is True
+    assert item["class_count"] == 3
+    assert item["property_count"] == 3
+    assert item["source"] == "generated"
+
+
+def test_ontology_version_is_404_without_an_ontology(client):
+    response = client.get("/kbs/5/ontology/versions/current", headers=_auth())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+def test_ontology_turtle_keeps_every_class_distinct(client):
+    """The defect this serialiser exists for: 3 Chinese-labelled classes stay 3."""
+    version = client.get("/kbs/2/ontology/versions", headers=_auth()).json()["items"][
+        0
+    ]["version_id"]
+
+    response = client.get(f"/kbs/2/ontology/versions/{version}", headers=_auth())
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/turtle")
+    turtle = response.text
+    for name in ("ReturnRequest", "TimeWindow", "ShippingFee"):
+        assert f":{name} a owl:Class" in turtle
+    assert "rdfs:domain :ReturnRequest" in turtle
+    assert "rdfs:range :TimeWindow" in turtle
+    assert turtle.count("a owl:Class") == 3
+
+
+def test_ontology_current_alias_serves_the_stored_version(client):
+    response = client.get("/kbs/2/ontology/versions/current", headers=_auth())
+
+    assert response.status_code == 200
+    assert response.text.strip()
+
+
+def test_unknown_ontology_version_is_404(client):
+    response = client.get("/kbs/2/ontology/versions/ov_deadbeef", headers=_auth())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+def test_unavailable_ontology_format_is_406(client):
+    version = client.get("/kbs/2/ontology/versions", headers=_auth()).json()["items"][
+        0
+    ]["version_id"]
+
+    response = client.get(
+        f"/kbs/2/ontology/versions/{version}?format=ttl", headers=_auth()
+    )
+
+    assert response.status_code == 406
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+# ---------------------------------------------------------------------------
+# /health
+# ---------------------------------------------------------------------------
+
+
+def test_health_reports_each_dependency_separately(client, service):
+    service.health_result = (
+        {
+            "status": "degraded",
+            "version": "test",
+            "checks": {
+                "qdrant": "ok",
+                "falkordb": "error",
+                "ontology": "ok",
+                "chat": "disabled",
+            },
+        },
+        200,
+    )
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_payload("HealthStatus", body) == []
+    assert body["checks"]["falkordb"] == "error"
+
+
+def test_health_is_503_when_a_required_dependency_is_down(client, service):
+    service.health_result = (
+        {
+            "status": "error",
+            "version": "test",
+            "checks": {"qdrant": "error", "falkordb": "ok"},
+        },
+        503,
+    )
+
+    response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.json()["status"] == "error"
+
+
+# ---------------------------------------------------------------------------
+# ontology serialisation
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_resolves_iris_from_name_not_label():
+    document = ontology_serializer.normalize_ontology(ONTOLOGY)
+
+    assert document.class_count == 3
+    assert document.class_iris() == [
+        "https://grove.example.org/ontology/aftersales/ReturnRequest",
+        "https://grove.example.org/ontology/aftersales/TimeWindow",
+        "https://grove.example.org/ontology/aftersales/ShippingFee",
+    ]
+    assert "退货申请" not in " ".join(document.class_iris())
+
+
+def test_turtle_round_trips_through_rdflib():
+    problems = ontology_serializer.verify_round_trip(ONTOLOGY)
+
+    assert problems == [], problems
+
+
+def test_turtle_round_trip_survives_class_names_with_no_ascii():
+    """A Chinese ``name`` must hash to its own IRI, never collapse onto one."""
+    ontology = {
+        "name": "中文本体",
+        "base_uri": "https://example.org/zh/",
+        "classes": [
+            {"name": "退货申请", "label": "退货申请"},
+            {"name": "时限", "label": "时限"},
+            {"name": "运费", "label": "运费"},
+        ],
+        "properties": [
+            {"name": "受时限约束", "domain": ["退货申请"], "range": ["时限"]}
+        ],
+    }
+
+    document = ontology_serializer.normalize_ontology(ontology)
+    iris = document.class_iris()
+
+    assert len(set(iris)) == 3
+    assert ontology_serializer.verify_round_trip(ontology) == []
+
+
+def test_round_trip_reports_collapsed_classes():
+    """The check must fail loudly on the Semantica defect, not pass vacuously."""
+    from ktem.api import ontology as module
+
+    original = module.write_turtle
+    module.write_turtle = lambda document: (
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n"
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+        "@prefix : <https://grove.example.org/ontology/aftersales/> .\n"
+        ':Entity a owl:Class ; rdfs:label "退货申请" .\n'
+    )
+    try:
+        problems = module.verify_round_trip(ONTOLOGY)
+    finally:
+        module.write_turtle = original
+
+    assert any("collapsed" in problem for problem in problems), problems
+
+
+def test_ontology_digest_is_content_addressed():
+    first = ontology_serializer.ontology_digest(ONTOLOGY)
+    again = ontology_serializer.ontology_digest(ONTOLOGY)
+    changed = dict(ONTOLOGY)
+    changed["version"] = "2026-12-08"
+
+    assert first == again
+    assert first != ontology_serializer.ontology_digest(changed)
+    assert first.startswith("ov_")
+
+
+def test_json_form_is_the_stored_document():
+    document = ontology_serializer.normalize_ontology(ONTOLOGY)
+
+    assert document.name == ONTOLOGY["name"]
+    assert document.base_uri.endswith("/")
+    assert document.competency_questions == ("退货的运费由谁承担？",)
+
+
+# ---------------------------------------------------------------------------
+# contract tables
+# ---------------------------------------------------------------------------
+
+
+def test_every_error_code_has_a_documented_status():
+    assert set(ERROR_CODES) == set(HTTP_STATUS_FOR_CODE)
+    for code in RETRYABLE_CODES:
+        assert HTTP_STATUS_FOR_CODE[code] == 503 or code == "rate_limited"
+
+
+def test_retry_after_is_only_carried_for_transient_codes():
+    transient = error_payload("kb_rebuilding", "m", "req_1", 60, None)
+    permanent = error_payload("not_found", "m", "req_1", 60, None)
+
+    assert transient["error"]["retry_after_seconds"] == 60
+    assert permanent["error"]["retry_after_seconds"] is None
+
+
+def test_error_response_header_and_body_agree():
+    response = error_response(
+        GroveError("kb_rebuilding", "rebuilding", retry_after_seconds=42),
+        "req_abc",
+    )
+
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "42"
+    body = json.loads(bytes(response.body))
+    assert validate_payload("ErrorEnvelope", body) == []
+    assert body["error"]["request_id"] == "req_abc"
+
+
+def test_unknown_error_code_cannot_be_constructed():
+    with pytest.raises(ValueError):
+        GroveError("teapot", "not a contract code")
+
+
+def test_validator_rejects_unknown_and_missing_fields():
+    problems = validate_payload(
+        "KbSummary",
+        {
+            "kb_id": "2",
+            "name": "库",
+            "state": "ready",
+            "created_at": "2026-01-01T00:00:00+08:00",
+            "updated_at": "2026-01-01T00:00:00+08:00",
+            "version": 1,
+            "surprise": True,
+        },
+    )
+
+    assert any("surprise" in str(problem) for problem in problems)
+
+
+def test_validator_rejects_a_boolean_where_an_integer_is_required():
+    problems = validate_payload(
+        "KbSummary",
+        {
+            "kb_id": "2",
+            "name": "库",
+            "state": "ready",
+            "created_at": "2026-01-01T00:00:00+08:00",
+            "updated_at": "2026-01-01T00:00:00+08:00",
+            "version": True,
+        },
+    )
+
+    assert any("version" in str(problem) for problem in problems)
+
+
+def test_validator_rejects_a_timestamp_without_offset():
+    problems = validate_payload(
+        "KbSummary",
+        {
+            "kb_id": "2",
+            "name": "库",
+            "state": "ready",
+            "created_at": "2026-01-01T00:00:00",
+            "updated_at": "2026-01-01T00:00:00+08:00",
+            "version": 1,
+        },
+    )
+
+    assert any("created_at" in str(problem) for problem in problems)
+
+
+def test_summary_projection_matches_the_kb_summary_schema(service):
+    summary = summarize(service.descriptors["2"])
+
+    assert validate_payload("KbSummary", summary) == []
+
+
+# ---------------------------------------------------------------------------
+# descriptor building against a real (temporary) index database
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def index_db(tmp_path, monkeypatch) -> Path:
+    """A real SQLite database with the ``ktem__index`` row shape."""
+    path = tmp_path / "sql.db"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE ktem__index (id INTEGER PRIMARY KEY, name TEXT, "
+        "index_type TEXT, config JSON)"
+    )
+    connection.execute(
+        "INSERT INTO ktem__index VALUES (?, ?, ?, ?)",
+        (
+            4242,
+            "测试知识库",
+            "ktem.index.file.semantica.SemanticaFileIndex",
+            json.dumps(
+                {
+                    "obie_ontology": json.dumps(ONTOLOGY, ensure_ascii=False),
+                    "obie_business_scenario": "电动自行车售后",
+                },
+                ensure_ascii=False,
+            ),
+        ),
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("GROVE_INDEX_DB", str(path))
+    return path
+
+
+def _offline_settings(tmp_path: Path, **overrides: Any) -> GroveApiSettings:
+    """Settings whose legs are local files only, so nothing is contacted."""
+    return GroveApiSettings(
+        api_key=API_KEY,
+        qdrant_url="http://127.0.0.1:1",  # refused immediately; see monkeypatch
+        graph_host="127.0.0.1",
+        graph_port=1,
+        **overrides,
+    )
+
+
+def test_version_counter_advances_once_per_content_change(
+    index_db: Path, tmp_path: Path, monkeypatch
+):
+    """``version`` is a counter: it moves when the content moves, and only then."""
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", lambda *a, **k: None
+    )
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", lambda path: None)
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        "ktem.api.descriptor._source_timestamps", lambda kb_id: (None, None)
+    )
+    settings = _offline_settings(tmp_path)
+
+    first = build_descriptor(settings, _row(4242))
+    again = build_descriptor(settings, _row(4242))
+
+    assert first.version == 1
+    assert again.version == 1
+    assert first.etag == again.etag
+
+    # Change something the descriptor describes.
+    _set_config(4242, {"grove_description": "新的描述"})
+    changed = build_descriptor(settings, _row(4242))
+
+    assert changed.version > first.version
+    assert changed.etag != first.etag
+
+
+def _row(kb_id: int):
+    from ktem.api.index_store import load_index_row
+
+    row = load_index_row(str(kb_id))
+    assert row is not None
+    return row
+
+
+def _set_config(kb_id: int, extra: dict[str, Any]) -> None:
+    from ktem.api.index_store import write_index_config
+
+    write_index_config(str(kb_id), extra)
+
+
+def test_descriptor_reports_the_stored_ontology(index_db: Path, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", lambda *a, **k: None
+    )
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", lambda path: None)
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 0)
+    settings = _offline_settings(tmp_path)
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert validate_payload("KbDescriptor", descriptor.body) == []
+    ontology_block = descriptor.body["ontology"]
+    assert ontology_block["enabled"] is True
+    assert ontology_block["class_count"] == 3
+    assert ontology_block["property_count"] == 3
+    assert ontology_block["definition_url"].startswith(
+        "/kbs/4242/ontology/versions/ov_"
+    )
+    # No vectors and no graph nodes: the honest state is degraded, not ready.
+    assert descriptor.body["state"] == "degraded"
+    assert descriptor.body["description"] == "电动自行车售后"
+
+
+def test_migration_pending_when_stored_dimension_differs(
+    index_db: Path, tmp_path, monkeypatch
+):
+    """Vectors from another embedding model are a *migration*, not a usable KB."""
+    from ktem.api.index_store import VectorLegFacts
+
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "ktem.api.descriptor.faiss_store_facts",
+        lambda path: VectorLegFacts(
+            backend="faiss",
+            endpoint=None,
+            collection="kh_index_4242",
+            dimension=2560,  # built by a different model than the 512-dim one
+            distance="cosine",
+            point_count=10,
+        ),
+    )
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 10)
+    settings = _offline_settings(tmp_path, embedding_dimension=512)
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert descriptor.body["state"] == "migration_pending"
+    assert "512" in descriptor.body["state_reason"]
+
+
+def test_migration_is_not_judged_when_the_dimension_is_unknown(
+    index_db: Path, tmp_path, monkeypatch
+):
+    """A remote model whose dimension is unconfigured must not be guessed at."""
+    from ktem.api.index_store import VectorLegFacts
+
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "ktem.api.descriptor.faiss_store_facts",
+        lambda path: VectorLegFacts(
+            backend="faiss",
+            endpoint=None,
+            collection="kh_index_4242",
+            dimension=2560,
+            distance="cosine",
+            point_count=10,
+        ),
+    )
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 10)
+    settings = _offline_settings(
+        tmp_path, embedding_provider="api", embedding_dimension=None
+    )
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert descriptor.body["state"] == "ready"
+
+
+# ---------------------------------------------------------------------------
+# settings
+# ---------------------------------------------------------------------------
+
+
+def test_settings_refuse_to_serve_without_a_token():
+    settings = GroveApiSettings(api_key="", qdrant_url="http://q:6333", graph_host="g")
+
+    assert any("GROVE_API_KEY" in problem for problem in settings.problems())
+
+
+def test_settings_refuse_a_short_token():
+    settings = GroveApiSettings(
+        api_key="short", qdrant_url="http://q:6333", graph_host="g"
+    )
+
+    assert any("short" in problem for problem in settings.problems())
+
+
+def test_settings_report_missing_chat_variables():
+    settings = GroveApiSettings(api_key=API_KEY, chat_model="m")
+
+    assert settings.chat_configured is False
+    assert settings.chat_missing_settings == [
+        "GROVE_CHAT_API_BASE",
+        "GROVE_CHAT_API_KEY",
+    ]
+
+
+def test_storage_credential_is_a_kind_never_a_value():
+    settings = GroveApiSettings(api_key=API_KEY, qdrant_api_key="super-secret")
+
+    assert settings.storage_credential_kind == "api_key"
+    assert "super-secret" not in settings.storage_credential_kind
+
+
+def test_local_embedding_defaults_match_the_pipeline():
+    """The dimension here decides ``migration_pending``; it must not drift."""
+    from ktem.api.config import LOCAL_EMBEDDING_DIM, LOCAL_EMBEDDING_MODEL
+    from ktem.index.file.semantica.pipelines import (
+        SEMANTICA_EMBEDDING_DIM,
+        SEMANTICA_EMBEDDING_MODEL,
+    )
+
+    assert LOCAL_EMBEDDING_DIM == SEMANTICA_EMBEDDING_DIM
+    assert LOCAL_EMBEDDING_MODEL == SEMANTICA_EMBEDDING_MODEL
+
+
+def test_schemas_cover_every_response_the_service_emits():
+    """Guards the validator itself: a missing table would silently pass everything."""
+    for name in (
+        "HealthStatus",
+        "KbList",
+        "KbSummary",
+        "KbDescriptor",
+        "SearchResponse",
+        "ChatResponse",
+        "OntologyVersionList",
+        "ErrorEnvelope",
+        "SearchRequest",
+        "ChatRequest",
+    ):
+        assert name in SCHEMAS

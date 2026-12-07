@@ -478,3 +478,11 @@ doc_env/
 # application data
 ktem_app_data/
 gradio_tmp/
+
+# Grove deployment config and scratch output
+# grove.env holds the real GROVE_API_KEY / storage credentials (copy of
+# grove.example.env, whose values are all empty); it must never be committed.
+# tmp/ holds long-running job state files (scripts/grove_selftest.py writes its
+# result under tmp/grove-svc/).
+grove.env
+tmp/

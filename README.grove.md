@@ -148,6 +148,8 @@ docker run -d --name grove -p 7860:7860 \
 | `HF_HUB_OFFLINE`                    | `1`                            | 运行时不联网。镜像已内置 embedding 模型（见下节），离线即可索引；要允许下载用 `-e HF_HUB_OFFLINE=0`                                              |
 | `HF_ENDPOINT`                       | 构建期 `https://hf-mirror.com` | **构建参数**（`--build-arg HF_ENDPOINT=...`），只在拉取内置模型时用；直连 huggingface.co 在本环境被封（P0 证据），换成你的镜像源或 `""` 用库默认 |
 | `GRADIO_SERVER_NAME` / `_PORT`      | `0.0.0.0` / `7860`             | 应用监听地址                                                                                                                                     |
+| `GROVE_SERVE`                       | `all`                          | `all`/`ui` 跑 Gradio；`api` 只跑知识库 API（见「API 服务」一节）                                                                                  |
+| `GROVE_API_HOST` / `GROVE_API_PORT` | `0.0.0.0` / `8081`             | API 监听地址（仅 `GROVE_SERVE=api` 时有意义）                                                                                                     |
 
 挂载点：`/app/ktem_app_data`（app sqlite、索引 store、reranker ONNX 工件）与
 `/app/.cache/huggingface`（bge 模型缓存）。启动脚本沿用上游 `launch.sh`；其中的
@@ -240,6 +242,115 @@ docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py --skip-exte
 
 PR 里的构建产物不在 GHCR，而是那次 run 的构建缓存（Actions 页面 → 该次 run → caches），
 需要镜像时用上面三条命令在本地重建；PR 的日志里能看到完整的构建耗时与冒烟输出。
+
+## API 服务（知识库即服务，`ktem.api`）
+
+Grove 作为**通用本体知识库中间件**对外的稳定边界：`grove-openapi.yaml` 定义的 7 个只读端点。
+实现在 `libs/ktem/ktem/api/`（随 ktem 包分发），是一个**独立 ASGI 应用**，不挂在 Gradio 上——
+API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、版本语义都和聊天 UI 的会话不是一回事，
+混在一起会把两者的故障模式绑在一起。
+
+| 端点                             | 作用                                     | 关键点                                                    |
+| -------------------------------- | ---------------------------------------- | --------------------------------------------------------- |
+| `GET /health`                    | 存活 + 各依赖就绪                        | 免鉴权；qdrant/falkordb/index_db/ontology/embedding/reranker/chat 分别报告 |
+| `GET /kbs`                       | 按 token 作用域列库                      | 游标分页、`state` 过滤                                    |
+| `GET /kbs/{kb_id}`               | 描述对象（`KbDescriptor`）               | `ETag` + `If-None-Match` → 304；`version` 是计数器        |
+| `POST /kbs/{kb_id}/search`       | 检索 → `RetrievedChunk` 列表             | 走 `SemanticaRetrievalPipeline`（向量召回 → 可选重排）    |
+| `POST /kbs/{kb_id}/chat`         | 检索 + 生成 + 引文                       | 需要 `GROVE_CHAT_*`；未配置时 503 并点名缺哪些变量         |
+| `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                     | 当前存储的本体就是唯一版本（按内容寻址）                  |
+| `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）            | 默认 `turtle`；`json`/`turtle`/`rdfxml`/`json-ld`          |
+
+### 启动
+
+```bash
+# 本地：先准备环境变量（所有变量及说明见 grove.example.env）
+cp grove.example.env grove.env          # grove.env 已 gitignore
+# 必须自己填 GROVE_API_KEY（>=16 字符），否则服务拒绝启动：
+#   openssl rand -hex 24
+set -a; . ./grove.env; set +a
+.venv/bin/python -m ktem.api            # 监听 GROVE_API_HOST:GROVE_API_PORT（默认 127.0.0.1:8081）
+
+# 容器：同一个镜像，由 GROVE_SERVE 选择进程
+docker run -d --name grove-api -p 8081:8081 --env-file grove.env \
+    -e GROVE_SERVE=api \
+    -e KH_SEMANTICA_GRAPH_HOST=host.docker.internal \
+    -e KH_SEMANTICA_QDRANT_URL=http://host.docker.internal:6333 \
+    -v grove-data:/app/ktem_app_data \
+    grove:local
+```
+
+`GROVE_SERVE`：`all`（默认，行为与之前完全一致，跑 Gradio）/ `ui` / `api`。既没这个变量时
+走 `all`，所以现有部署不受影响。
+
+### 环境变量
+
+完整清单与逐项说明在仓库根的 **`grove.example.env`**（可直接抄用）。分组：
+
+| 组   | 变量                                                                        |
+| ---- | --------------------------------------------------------------------------- |
+| 服务 | `GROVE_API_KEY`（必需）、`GROVE_KB_IDS`、`GROVE_API_HOST/PORT`、`GROVE_VERSION` |
+| 存储 | `KH_SEMANTICA_QDRANT_URL`（必需）、`_API_KEY`、`KH_SEMANTICA_GRAPH_HOST`（必需）/`_PORT`/`_PASSWORD`、`GROVE_INDEX_DB` |
+| 嵌入 | `KH_GROVE_EMBEDDING_PROVIDER`、`_MODEL`、`GROVE_EMBEDDING_DIMENSION`、`_API_BASE/_API_KEY/_REVISION` |
+| 重排 | `KH_SEMANTICA_RERANKER_BACKEND`、`KH_GROVE_RERANK_*`                        |
+| 问答 | `GROVE_CHAT_API_BASE` / `_API_KEY` / `_MODEL`（三个都配才启用 `/chat`）      |
+| 对外 | `GROVE_ALLOW_DIRECT_ACCESS`、`GROVE_ONTOLOGY_BASE_URI`、`GROVE_HEALTH_OPTIONAL` |
+
+**凭证纪律**：所有凭证只从环境变量读；`GROVE_API_KEY` 为空或短于 16 字符**拒绝启动**
+（不允许无鉴权服务）；Qdrant/FalkorDB 的 key 只用于 Grove 自己的连接，描述对象里只报
+**凭证类型**（`api_key`/`none`），绝不回传凭证值。
+
+### 自测（不依赖任何应用或客户数据）
+
+```bash
+# 一键：自造知识库（内置 scripts/sample_docs 语料 + 自带本体）→ 起服务 → 跑完 7 个端点 → 清理
+.venv/bin/python scripts/grove_selftest.py
+
+# 结果落 tmp/grove-svc/selftest-status.json；--keep 保留临时库，--docs 控制索引篇数
+```
+
+脚本自己生成临时 bearer token（不落盘、不写日志），覆盖：鉴权 401、越权 404、`ETag`→304、
+请求校验 400、`kb_version_stale` 409、`kb_rebuilding` / `kb_not_ready` 503（**真的**写
+`grove_rebuilding` 与空库来触发，不是空断言）、本体 turtle 导出 3 个类不塌陷 + rdflib 往返、
+`version` 计数器稳定与推进。需要 embedding 模型；FalkorDB 可达时额外校验图腿。
+
+### 契约一致性校验
+
+```bash
+.venv/bin/python scripts/check_grove_api_schema.py \
+    --spec /path/to/grove-openapi.yaml
+```
+
+逐 schema、逐字段比对 `ktem/api/schema.py`（代码里的字段表）与 spec 的类型/必填/枚举/边界/
+`additionalProperties`，并核对 spec 里的路径与实际服务的是同一组。不一致打印 `DIFF ...` 并非零退出。
+
+### 状态与版本的真实来源
+
+这三个状态**都是真判**，不是占位：
+
+- `rebuilding`：索引行上的 `grove_rebuilding` 覆盖键（仓库没有重建引擎，只有索引工具会写这个键）。
+  置位时描述对象报 `rebuilding`，`/search`、`/chat` 回 503 `kb_rebuilding` + `Retry-After`
+  （`grove_rebuilding_retry_after`，默认 60）。
+- `migration_pending`：盘上向量的维度 ≠ 当前配置模型输出维度（本地档 = 512）。语义即 spec 的
+  「存的是旧 embedding 模型的向量」；`api` 档维度未知时**不判定**（`GROVE_EMBEDDING_DIMENSION` 可显式给）。
+- `kb_not_ready`：该库没有任何向量。
+
+`version` 是**计数器**：索引行里存 `grove_kb_version` 与它签发时的内容摘要 `grove_kb_version_digest`；
+内容摘要变了才 +1（一次读-改-写，`BEGIN IMMEDIATE` 内合并，不覆盖 app 自己的 config 键）。
+所以「缓存了 version 的调用方」只在副本真的过期时才看到数字变化；`etag` 由 `version` + 摘要派生。
+
+### 显式拒绝（不静默降级）
+
+| 情况                                       | 响应                                                       |
+| ------------------------------------------ | ---------------------------------------------------------- |
+| `include.vectors=true`                     | 400 `invalid_request`（服务只回 chunk 元数据，不回向量）    |
+| `filters.metadata`                         | 400 `invalid_request`（未实现，不假装过滤了）              |
+| `mode` 不在描述对象 `retrieval.modes` 内   | 400 `invalid_request`                                      |
+| 请求的 body 有 spec 未定义字段             | 400 `invalid_request`                                      |
+| 本体 `format` 不可用（rdflib 缺失时的 rdfxml/json-ld） | 406，描述对象的 `ontology.formats` 也不会宣称它 |
+| `/chat` 未配模型                           | 503 `upstream_unavailable`，message 点名缺哪个 `GROVE_CHAT_*` |
+
+另：`vectors.backend=faiss` 时 `access.granted_legs` **不含** `vector`——faiss 是 Grove 进程内的
+本地文件，外部进程根本连不上，此时路径 B 的向量腿不成立。
 
 ## 外部 embedding / rerank API（OpenAI 兼容）
 

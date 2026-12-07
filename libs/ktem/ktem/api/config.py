@@ -1,0 +1,257 @@
+"""Deployment configuration of the Grove knowledge-base API.
+
+Every value is read from the environment (``grove.example.env`` documents the
+full set). No credential is ever read from a file in this repository: the bearer
+token and the storage passwords are deployment configuration, and
+:meth:`GroveApiSettings.validate_for_serve` refuses to start the service without
+them rather than serving unauthenticated.
+
+The environment is authoritative and ``.env`` (through ``flowsettings``) is the
+fallback, which is the same precedence the rest of the app uses.
+
+``GroveApiSettings`` is frozen: a route cannot change deployment settings at
+runtime, and a test can build one object and know exactly what the app runs with.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+__all__ = [
+    "LOCAL_EMBEDDING_DIM",
+    "LOCAL_EMBEDDING_MODEL",
+    "MIN_API_KEY_LENGTH",
+    "GroveApiSettings",
+    "GroveConfigError",
+]
+
+
+class GroveConfigError(RuntimeError):
+    """Deployment configuration is unusable; the service must not start."""
+
+
+#: Defaults of the local embedding leg. ``pipelines.py`` owns the real values
+#: (``SEMANTICA_EMBEDDING_MODEL`` / ``SEMANTICA_EMBEDDING_DIM``); they are
+#: repeated here so this module stays importable without the semantica import
+#: chain, and ``ktem_tests/test_grove_api.py`` asserts the two never diverge.
+LOCAL_EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
+LOCAL_EMBEDDING_DIM = 512
+
+#: Shortest accepted bearer token. A shorter one is trivially guessable, and a
+#: service that looks authenticated is worse than one that refuses to start.
+MIN_API_KEY_LENGTH = 16
+
+#: Fallback base URI for ontologies that carry no ``base_uri`` of their own.
+DEFAULT_ONTOLOGY_BASE_URI = "https://grove.example.org/ontology/"
+
+
+def _env(name: str, default: str = "") -> str:
+    """Environment first, then the app settings (``.env`` via flowsettings)."""
+    raw = os.environ.get(name)
+    if raw is not None and raw.strip():
+        return raw.strip()
+    try:
+        from theflow.settings import settings as flowsettings
+    except Exception:  # noqa: BLE001 - theflow is unavailable outside the app
+        return default
+    value = getattr(flowsettings, name, None)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    return str(value).strip()
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env(name, "").lower()
+    if not raw:
+        return default
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _env_optional_int(name: str) -> Optional[int]:
+    raw = _env(name, "")
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _env_int(name: str, default: int) -> int:
+    value = _env_optional_int(name)
+    return default if value is None else value
+
+
+@dataclass(frozen=True)
+class GroveApiSettings:
+    """Everything the service needs to know about its deployment."""
+
+    # --- authentication ---------------------------------------------------
+    #: Bearer token this deployment accepts. Never logged, never in a response.
+    api_key: str = ""
+    #: Knowledge bases this token may see; empty means the whole deployment.
+    kb_scope: tuple[str, ...] = ()
+
+    # --- storage legs -----------------------------------------------------
+    qdrant_url: str = ""
+    qdrant_api_key: str = ""
+    graph_host: str = ""
+    graph_port: int = 6379
+    graph_password: str = ""
+
+    # --- embedding leg ----------------------------------------------------
+    embedding_provider: str = "local"
+    embedding_model: str = LOCAL_EMBEDDING_MODEL
+    #: Output dimension of ``embedding_model``. Only needed when the leg holds no
+    #: vectors yet and the model is remote (its dimension is not in its name).
+    embedding_dimension: Optional[int] = None
+    embedding_api_base: str = ""
+    embedding_api_key: str = ""
+    embedding_revision: Optional[str] = None
+
+    # --- rerank leg -------------------------------------------------------
+    reranker_backend: str = "onnx"
+    rerank_api_base: str = ""
+    rerank_api_key: str = ""
+    rerank_model: str = ""
+
+    # --- answer synthesis (POST /kbs/{kb_id}/chat) ------------------------
+    chat_api_base: str = ""
+    chat_api_key: str = ""
+    chat_model: str = ""
+
+    # --- access / presentation -------------------------------------------
+    allow_direct_access: bool = True
+    ontology_base_uri: str = DEFAULT_ONTOLOGY_BASE_URI
+    #: Checks that may be down without making the deployment unhealthy. Both
+    #: defaults are soft dependencies: retrieval still works without them.
+    health_optional: frozenset[str] = frozenset({"reranker", "chat"})
+
+    # --- the service itself ----------------------------------------------
+    service_version: str = "1.0.0"
+    api_host: str = "127.0.0.1"
+    api_port: int = 8081
+    #: Validate every response against the spec's field tables; mismatches are
+    #: logged (never turned into a 5xx), so drift is visible in the log.
+    validate_responses: bool = True
+
+    @classmethod
+    def from_env(cls) -> "GroveApiSettings":
+        """Build the settings from the process environment."""
+        provider = (_env("KH_GROVE_EMBEDDING_PROVIDER", "local") or "local").lower()
+        model = _env("KH_GROVE_EMBEDDING_MODEL", "")
+        if not model:
+            model = LOCAL_EMBEDDING_MODEL if provider == "local" else ""
+        dimension = _env_optional_int("GROVE_EMBEDDING_DIMENSION")
+        if dimension is None and provider == "local":
+            dimension = LOCAL_EMBEDDING_DIM
+        scope = tuple(
+            item.strip() for item in _env("GROVE_KB_IDS", "").split(",") if item.strip()
+        )
+        optional = frozenset(
+            item.strip().lower()
+            for item in _env("GROVE_HEALTH_OPTIONAL", "reranker,chat").split(",")
+            if item.strip()
+        )
+        return cls(
+            api_key=_env("GROVE_API_KEY", ""),
+            kb_scope=scope,
+            qdrant_url=_env("KH_SEMANTICA_QDRANT_URL", ""),
+            qdrant_api_key=_env("KH_SEMANTICA_QDRANT_API_KEY", ""),
+            graph_host=_env("KH_SEMANTICA_GRAPH_HOST", ""),
+            graph_port=_env_int("KH_SEMANTICA_GRAPH_PORT", 6379),
+            graph_password=_env("KH_SEMANTICA_GRAPH_PASSWORD", ""),
+            embedding_provider=provider,
+            embedding_model=model,
+            embedding_dimension=dimension,
+            embedding_api_base=_env("KH_GROVE_EMBEDDING_API_BASE", ""),
+            embedding_api_key=_env("KH_GROVE_EMBEDDING_API_KEY", ""),
+            embedding_revision=_env("KH_GROVE_EMBEDDING_REVISION", "") or None,
+            reranker_backend=(_env("KH_SEMANTICA_RERANKER_BACKEND", "onnx") or "onnx"),
+            rerank_api_base=_env("KH_GROVE_RERANK_API_BASE", ""),
+            rerank_api_key=_env("KH_GROVE_RERANK_API_KEY", ""),
+            rerank_model=_env("KH_GROVE_RERANK_MODEL", ""),
+            chat_api_base=_env("GROVE_CHAT_API_BASE", ""),
+            chat_api_key=_env("GROVE_CHAT_API_KEY", ""),
+            chat_model=_env("GROVE_CHAT_MODEL", ""),
+            allow_direct_access=_env_bool("GROVE_ALLOW_DIRECT_ACCESS", True),
+            ontology_base_uri=_env(
+                "GROVE_ONTOLOGY_BASE_URI", DEFAULT_ONTOLOGY_BASE_URI
+            ),
+            health_optional=optional,
+            service_version=_env("GROVE_VERSION", "1.0.0"),
+            api_host=_env("GROVE_API_HOST", "127.0.0.1"),
+            api_port=_env_int("GROVE_API_PORT", 8081),
+            validate_responses=_env_bool("GROVE_VALIDATE_RESPONSES", True),
+        )
+
+    # --- derived facts ----------------------------------------------------
+
+    @property
+    def span(self) -> str:
+        """Token scope as a set of kb ids; empty means "everything"."""
+        return ",".join(self.kb_scope)
+
+    @property
+    def chat_configured(self) -> bool:
+        """Whether answer synthesis has an endpoint, a key and a model."""
+        return bool(self.chat_api_base and self.chat_api_key and self.chat_model)
+
+    @property
+    def chat_missing_settings(self) -> list[str]:
+        """The ``GROVE_CHAT_*`` variables that are still empty."""
+        return [
+            name
+            for name, value in (
+                ("GROVE_CHAT_API_BASE", self.chat_api_base),
+                ("GROVE_CHAT_API_KEY", self.chat_api_key),
+                ("GROVE_CHAT_MODEL", self.chat_model),
+            )
+            if not value
+        ]
+
+    @property
+    def rerank_api_configured(self) -> bool:
+        return bool(self.rerank_api_base and self.rerank_api_key and self.rerank_model)
+
+    @property
+    def storage_credential_kind(self) -> str:
+        """``api_key`` when a storage leg is authenticated, else ``none``.
+
+        Only the kind is ever reported: putting the value in a response would
+        make the bearer token equivalent to full database access.
+        """
+        if self.qdrant_api_key or self.graph_password:
+            return "api_key"
+        return "none"
+
+    def problems(self) -> list[str]:
+        """Configuration problems that must stop the service from starting."""
+        found: list[str] = []
+        if not self.api_key:
+            found.append("GROVE_API_KEY is empty: refusing to serve unauthenticated")
+        elif len(self.api_key) < MIN_API_KEY_LENGTH:
+            found.append(
+                f"GROVE_API_KEY is too short ({len(self.api_key)} chars, "
+                f"need >= {MIN_API_KEY_LENGTH})"
+            )
+        if not self.qdrant_url:
+            found.append("KH_SEMANTICA_QDRANT_URL is empty")
+        if not self.graph_host:
+            found.append("KH_SEMANTICA_GRAPH_HOST is empty")
+        if self.embedding_provider not in {"local", "api"}:
+            found.append(
+                "KH_GROVE_EMBEDDING_PROVIDER must be 'local' or 'api', "
+                f"got {self.embedding_provider!r}"
+            )
+        if self.embedding_provider == "api" and not self.embedding_model:
+            found.append("KH_GROVE_EMBEDDING_MODEL is empty but the provider is 'api'")
+        return found
+
+    def validate_for_serve(self) -> None:
+        """Raise :class:`GroveConfigError` when the deployment cannot serve."""
+        problems = self.problems()
+        if problems:
+            raise GroveConfigError("Grove API cannot start: " + "; ".join(problems))

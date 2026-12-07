@@ -103,7 +103,10 @@ ENV KH_GROVE_OFFLINE_ASSETS=true \
     KH_SEMANTICA_QDRANT_URL=http://127.0.0.1:6333 \
     HF_HOME=/app/.cache/huggingface \
     GRADIO_SERVER_NAME=0.0.0.0 \
-    GRADIO_SERVER_PORT=7860
+    GRADIO_SERVER_PORT=7860 \
+    GROVE_SERVE=all \
+    GROVE_API_HOST=0.0.0.0 \
+    GROVE_API_PORT=8081
 
 # Local embedding model (BAAI/bge-small-zh-v1.5, ~92MB) baked into the model
 # cache so indexing works out of the box and offline: embedding is a hard
@@ -141,7 +144,7 @@ RUN HF_HUB_CACHE=/app/.cache/huggingface \
 RUN /app/.venv/bin/python /app/scripts/grove_healthcheck.py \
     --skip-external --skip-app --check-embedding
 
-EXPOSE 7860
+EXPOSE 7860 8081
 
 # Strict by default: also requires FalkorDB and Qdrant to be reachable.
 # Run with `--skip-external` (see scripts/grove_healthcheck.py) when the image
@@ -149,4 +152,12 @@ EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=15s --start-period=180s --retries=3 \
     CMD ["/app/.venv/bin/python", "/app/scripts/grove_healthcheck.py"]
 
+# Two entry points, selected by GROVE_SERVE (see launch.sh):
+#   GROVE_SERVE=all (default)  the Gradio UI on 7860, as before
+#   GROVE_SERVE=api            the knowledge-base API on 8081 only
+# `python -m ktem.api` refuses to start without GROVE_API_KEY, so an API
+# deployment must pass one (--env-file grove.example.env documents every
+# variable). The API's own liveness endpoint is GET /health; it is not part of
+# this HEALTHCHECK because it reports per-store state, not whether the container
+# should be restarted.
 ENTRYPOINT ["sh", "/app/launch.sh"]

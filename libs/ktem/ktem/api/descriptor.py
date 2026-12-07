@@ -1,0 +1,697 @@
+"""The ``KbDescriptor``: what Grove tells a caller about one knowledge base.
+
+Two derived facts live here, and both are computed from measurements rather than
+stored as truth:
+
+``state``
+    ``rebuilding`` — the operator flagged a rebuild on the index row
+    (``grove_rebuilding``); there is no rebuild engine inside the service to
+    observe, so the flag *is* the fact.
+    ``migration_pending`` — the vectors on disk were built by a different
+    embedding model than the one configured now, detected by comparing the
+    stored dimension with the configured model's dimension. When the configured
+    model is remote and its dimension is unknown, no verdict is invented.
+    ``degraded`` — a leg cannot be measured (FalkorDB) or holds nothing.
+    ``ready`` — everything above is ruled out.
+
+``version``
+    ``version`` is a *counter*, not a content hash: the contract promises it
+    increases when the descriptor changes and callers cache on it, so it is kept
+    in the index row (``grove_kb_version``) together with the digest of the
+    content it was issued for (``grove_kb_version_digest``). A read that finds a
+    different digest bumps the counter once and writes it back. ``etag`` is then
+    derived from ``version`` plus that digest, so a cached ``etag`` keeps matching
+    until something the descriptor describes actually changes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from . import ontology as ontology_serializer
+from .config import GroveApiSettings, LOCAL_EMBEDDING_DIM
+from .errors import GroveError
+from .index_store import (
+    CONFIG_BUSINESS_SCENARIO,
+    CONFIG_CREATED_AT,
+    CONFIG_DESCRIPTION,
+    CONFIG_EMBEDDING,
+    CONFIG_KB_VERSION,
+    CONFIG_ONTOLOGY_UPDATED_AT,
+    CONFIG_REBUILDING,
+    CONFIG_REBUILDING_REASON,
+    CONFIG_REBUILDING_RETRY_AFTER,
+    CONFIG_UPDATED_AT,
+    GRAPH_NODE_LABEL,
+    GRAPH_SCHEMA_VERSION,
+    IndexRow,
+    VectorLegFacts,
+    faiss_store_facts,
+    graph_facts,
+    qdrant_collection_facts,
+    semantica_collection_name,
+    stored_ontology,
+)
+from .index_store import write_index_config
+
+__all__ = [
+    "MAX_TOP_K",
+    "MAX_QUERY_LENGTH",
+    "RETRIEVAL_MODES",
+    "SUPPORTED_FILTERS",
+    "Descriptor",
+    "build_descriptor",
+    "kb_state",
+    "retrieval_gate",
+    "summarize",
+]
+
+logger = logging.getLogger(__name__)
+
+#: ``KbDescriptor.schema_version``: bumped only for additive descriptor changes.
+SCHEMA_VERSION = "1"
+
+DEFAULT_TOP_K = 5
+MAX_TOP_K = 50
+MAX_QUERY_LENGTH = 2000
+
+#: Modes the retrieval endpoints can actually serve.
+RETRIEVAL_MODES = ("vector", "vector_rerank")
+
+#: Filters the retrieval endpoints actually implement. ``metadata`` is part of
+#: the contract's enum but not implemented here, so it is not advertised and a
+#: request using it is refused (400) instead of silently returning unfiltered
+#: results.
+SUPPORTED_FILTERS = ("file_ids",)
+
+#: Retry hints for the transient states. Rebuilding is operator-driven, so the
+#: default is conservative; an operator can shorten it per index.
+DEFAULT_REBUILDING_RETRY_AFTER = 60
+DEFAULT_NOT_READY_RETRY_AFTER = 30
+
+
+@dataclass(frozen=True)
+class Descriptor:
+    """A built descriptor plus the measurements a request handler still needs."""
+
+    kb_id: str
+    body: dict[str, Any]
+    index: IndexRow
+    vectors: VectorLegFacts
+    state: str
+    state_reason: Optional[str]
+    version: int
+    etag: str
+
+    @property
+    def ontology_document(self) -> Optional[dict[str, Any]]:
+        return stored_ontology(self.index.config)
+
+
+# --- timestamps -----------------------------------------------------------
+
+
+def _isoformat(value: datetime) -> str:
+    """ISO-8601 with an offset, as ``KbSummary.created_at`` requires."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone().isoformat(timespec="seconds")
+
+
+def _parse_timestamp(raw: Any) -> Optional[datetime]:
+    if isinstance(raw, datetime):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip().replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def kb_timestamps(row: IndexRow) -> tuple[str, str]:
+    """``(created_at, updated_at)`` for a knowledge base.
+
+    Order of truth: the operator-recorded keys on the index row, then the real
+    ``date_created`` of the indexed sources (the only timestamps kotaemon
+    stores), then the index database's own mtime. Nothing here reads the clock,
+    because "when did this change" must not become "when did you ask".
+    """
+    created = _parse_timestamp(row.config.get(CONFIG_CREATED_AT))
+    updated = _parse_timestamp(row.config.get(CONFIG_UPDATED_AT))
+    if created is None or updated is None:
+        source_created, source_updated = _source_timestamps(row.kb_id)
+        created = created or source_created
+        updated = updated or source_updated
+    if created is None and updated is None:
+        fallback = _database_mtime()
+        created = updated = fallback
+    created = created or updated
+    updated = updated or created
+    assert created is not None and updated is not None  # for type checkers
+    return _isoformat(created), _isoformat(updated)
+
+
+def _parse_source_timestamp(value: Any) -> Optional[datetime]:
+    """Parse a ``date_created`` cell into an aware datetime, or None.
+
+    Two formats reach this column and both are legitimate: kotaemon's own
+    ``Source`` model writes a ``datetime`` (SQLAlchemy stores it as the text
+    format ``YYYY-MM-DD HH:MM:SS[.ffffff]``), while older imports wrote a Unix
+    epoch as a number. Assuming epoch only made every real index fail with
+    ``could not convert string to float``.
+    """
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    # Numeric strings: an epoch written as text.
+    try:
+        return datetime.fromtimestamp(float(text), tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        # SQLite has no timezone type; kotaemon writes UTC-naive values.
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _source_timestamps(kb_id: str) -> tuple[Optional[datetime], Optional[datetime]]:
+    """Min/max ``date_created`` of the index's source table, when it exists."""
+    import sqlite3
+
+    from .index_store import index_db_path
+
+    path = index_db_path()
+    if not path.is_file():
+        return None, None
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            row = connection.execute(
+                f"SELECT MIN(date_created), MAX(date_created) "
+                f"FROM index__{_safe_id(kb_id)}__source"
+            ).fetchone()
+        except sqlite3.Error:
+            return None, None
+    finally:
+        connection.close()
+    if not row:
+        return None, None
+    parsed = [_parse_source_timestamp(value) for value in row]
+    parsed = [value for value in parsed if value is not None]
+    if not parsed:
+        return None, None
+    return min(parsed), max(parsed)
+
+
+def _safe_id(kb_id: str) -> str:
+    """kb_id as a table-name fragment; anything unexpected is refused."""
+    if not kb_id.isalnum():
+        raise GroveError("internal", f"refusing to read table for kb_id {kb_id!r}")
+    return kb_id
+
+
+def _database_mtime() -> datetime:
+    from .index_store import index_db_path
+
+    try:
+        return datetime.fromtimestamp(index_db_path().stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return datetime.now(timezone.utc)
+
+
+# --- legs -----------------------------------------------------------------
+
+
+def _vector_leg(settings: GroveApiSettings, row: IndexRow) -> VectorLegFacts:
+    """The vector leg, preferring a real Qdrant collection over the faiss file.
+
+    A Semantica knowledge base keeps its vectors in the in-process faiss store;
+    those coordinates are not reachable from another process, which is why the
+    descriptor reports ``backend: faiss`` with a null endpoint. When a Qdrant
+    collection with the same name also exists, that one *is* reachable, so it is
+    reported instead.
+    """
+    collection = semantica_collection_name(row.kb_id)
+    qdrant = qdrant_collection_facts(settings, collection)
+    if qdrant is not None:
+        return qdrant
+    faiss = faiss_store_facts(_faiss_store_dir(collection))
+    if faiss is not None:
+        return faiss
+    if not row.is_semantica:
+        return VectorLegFacts(
+            backend="qdrant",
+            endpoint=settings.qdrant_url or None,
+            collection=collection,
+            dimension=settings.embedding_dimension or LOCAL_EMBEDDING_DIM,
+            distance="cosine",
+            point_count=0,
+        )
+    return VectorLegFacts(
+        backend="faiss",
+        endpoint=None,
+        collection=collection,
+        dimension=settings.embedding_dimension or LOCAL_EMBEDDING_DIM,
+        distance="cosine",
+        point_count=0,
+    )
+
+
+def _faiss_store_dir(collection: str):
+    """The per-index Semantica store directory, resolved exactly as the index does."""
+    try:
+        from ktem.index.file.semantica.pipelines import semantica_store_dir
+    except Exception:  # noqa: BLE001 - keeps the descriptor usable without ktem
+        return _fallback_store_dir(collection)
+    try:
+        return _path(semantica_store_dir(collection))
+    except Exception:  # noqa: BLE001 - a broken settings read must not 500 a GET
+        return _fallback_store_dir(collection)
+
+
+def _path(value):
+    from pathlib import Path
+
+    return Path(str(value))
+
+
+def _fallback_store_dir(collection: str):
+    import os
+    from pathlib import Path
+
+    try:
+        from theflow.settings import settings as flowsettings
+    except Exception:  # noqa: BLE001
+        flowsettings = None
+    user_data_dir = getattr(flowsettings, "KH_USER_DATA_DIR", None)
+    if not user_data_dir:
+        app_data = os.environ.get("KH_APP_DATA_DIR", "ktem_app_data")
+        user_data_dir = Path(app_data) / "user_data"
+    return Path(str(user_data_dir)) / "semantica" / collection
+
+
+def _reranker_capability(settings: GroveApiSettings) -> tuple[str, dict[str, Any]]:
+    """Active reranker tier and the descriptor's ``retrieval.rerank`` block.
+
+    Reads ``reranker_assets``, not ``pipelines``: the tier is decidable from
+    paths and settings alone, and importing the pipeline module (which pulls in
+    the semantica import chain) on every descriptor read would be seconds of
+    work for a boolean.
+
+    A degraded reranker means ``vector_rerank`` cannot run, so the mode is not
+    offered at all and ``modes`` does not advertise it.
+    """
+    try:
+        from ktem.index.file.semantica.reranker_assets import (
+            SEMANTICA_RERANKER_MODEL,
+            reranker_state,
+        )
+    except Exception as exc:  # noqa: BLE001 - never let this break a GET
+        logger.warning("reranker tier undecidable: %s", exc)
+        return "degraded", {"enabled": False, "backend": None, "model": None}
+
+    backend = (settings.reranker_backend or "onnx").lower()
+    state, _detail = reranker_state(backend, settings.rerank_api_configured)
+    if state == "degraded":
+        return "degraded", {"enabled": False, "backend": None, "model": None}
+    spec_backend = state if state in {"onnx", "torch", "api"} else "onnx"
+    model = settings.rerank_model or SEMANTICA_RERANKER_MODEL
+    return state, {"enabled": True, "backend": spec_backend, "model": model}
+
+
+def _embedding_block(settings: GroveApiSettings, row: IndexRow) -> dict[str, Any]:
+    configured = row.config.get(CONFIG_EMBEDDING) or {}
+    if not isinstance(configured, dict):
+        configured = {}
+    return {
+        "provider": configured.get("provider") or settings.embedding_provider,
+        "model": configured.get("model") or settings.embedding_model or None,
+        "revision": configured.get("revision") or settings.embedding_revision,
+    }
+
+
+# --- state ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _State:
+    state: str
+    reason: Optional[str]
+    retry_after: Optional[int] = None
+
+
+def kb_state(
+    settings: GroveApiSettings,
+    row: IndexRow,
+    vectors: VectorLegFacts,
+    graph_node_count: Optional[int],
+    graph_error: Optional[str],
+) -> _State:
+    """The knowledge base's lifecycle state, from measured facts only."""
+    if bool(row.config.get(CONFIG_REBUILDING)):
+        reason = str(
+            row.config.get(CONFIG_REBUILDING_REASON)
+            or "vectors are being rebuilt; coordinates must not be used"
+        )
+        retry_after = _int_or(
+            row.config.get(CONFIG_REBUILDING_RETRY_AFTER),
+            DEFAULT_REBUILDING_RETRY_AFTER,
+        )
+        return _State("rebuilding", reason, retry_after)
+
+    expected = settings.embedding_dimension
+    if expected and vectors.point_count > 0 and vectors.dimension != expected:
+        return _State(
+            "migration_pending",
+            f"stored vectors are {vectors.dimension}-dimensional but the "
+            f"configured embedding model emits {expected}; reindex required",
+        )
+
+    if graph_error is not None:
+        return _State("degraded", f"graph leg unreachable: {graph_error}")
+    if vectors.point_count == 0:
+        return _State("degraded", "vector leg holds no points")
+    if graph_node_count == 0:
+        return _State("degraded", "graph leg holds no chunk nodes")
+    return _State("ready", None)
+
+
+def _int_or(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def retrieval_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
+    """Raise the contract's 503 when this knowledge base cannot answer now.
+
+    The three codes are answered from state, never defaulted:
+    ``kb_rebuilding`` while a rebuild is flagged, ``kb_not_ready`` when there are
+    no vectors at all *or* the stored vectors belong to another embedding model
+    (serving them would return noise, which the contract would rather fail on).
+    """
+    if descriptor.state == "rebuilding":
+        retry_after = _int_or(
+            descriptor.index.config.get(CONFIG_REBUILDING_RETRY_AFTER),
+            DEFAULT_REBUILDING_RETRY_AFTER,
+        )
+        raise GroveError(
+            "kb_rebuilding",
+            descriptor.state_reason or "knowledge base is rebuilding",
+            retry_after_seconds=retry_after,
+        )
+    if descriptor.state == "migration_pending":
+        raise GroveError(
+            "kb_not_ready",
+            descriptor.state_reason
+            or "stored vectors were built by another embedding model",
+            retry_after_seconds=DEFAULT_REBUILDING_RETRY_AFTER,
+        )
+    if descriptor.vectors.point_count == 0:
+        raise GroveError(
+            "kb_not_ready",
+            "knowledge base holds no vectors yet",
+            retry_after_seconds=DEFAULT_NOT_READY_RETRY_AFTER,
+        )
+
+
+# --- version --------------------------------------------------------------
+
+
+def _content_digest(body_without_version: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        body_without_version, ensure_ascii=False, sort_keys=True, default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+DIGEST_CONFIG_KEY = "grove_kb_version_digest"
+
+
+def _issue_version(row: IndexRow, digest: str) -> int:
+    """Return the knowledge base version, bumping the stored counter if needed.
+
+    The counter and the digest it was issued for live in the same index row. A
+    content change with an unchanged digest is impossible (the digest covers the
+    content), and a digest change always yields exactly one increment, so the
+    number a caller caches only moves when their cached copy is stale.
+    """
+    stored_version = _int_or(row.config.get(CONFIG_KB_VERSION), 0)
+    stored_digest = row.config.get(DIGEST_CONFIG_KEY)
+    if stored_digest == digest and stored_version > 0:
+        return stored_version
+    version = max(stored_version, 0) + 1
+    updated = dict(row.config)
+    updated[CONFIG_KB_VERSION] = version
+    updated[DIGEST_CONFIG_KEY] = digest
+    try:
+        write_index_config(row.kb_id, updated)
+    except GroveError:
+        # A read-only database is a supported deployment (a replica serving the
+        # API). The descriptor is still correct for this request; only the
+        # counter cannot advance, which the log records.
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "cannot persist the knowledge-base version for %s; "
+            "descriptor versions will not advance",
+            row.kb_id,
+        )
+    return version
+
+
+def _etag(kb_id: str, version: int, digest: str) -> str:
+    return f'W/"kb-{kb_id}-v{version}-{digest[:6]}"'
+
+
+# --- the descriptor -------------------------------------------------------
+
+
+def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
+    """Assemble the descriptor from live measurements of every leg."""
+    vectors = _vector_leg(settings, row)
+
+    # The graph name is NOT the vector collection name: the collection carries an
+    # embedding-provider suffix (``kh_index_9951--api-qwen3-embedding-4b``) while
+    # the FalkorDB graph is always ``kh_index_{id}`` (see the Semantica index
+    # type). Using the collection here made graph_facts look for a graph that
+    # never exists, so every knowledge base reported an empty graph leg and a
+    # degraded state -- and search refused with 503.
+    graph_error: Optional[str] = None
+    graph_node_count: Optional[int] = None
+    try:
+        graph_node_count = graph_facts(settings, vectors.graph_name)
+    except GroveError as exc:
+        graph_error = exc.message
+
+    state = kb_state(settings, row, vectors, graph_node_count, graph_error)
+    created_at, updated_at = kb_timestamps(row)
+    ontology_raw = stored_ontology(row.config)
+    ontology_document = (
+        ontology_serializer.normalize_ontology(ontology_raw) if ontology_raw else None
+    )
+    reranker_tier, rerank_block = _reranker_capability(settings)
+    grant_vector_directly = settings.allow_direct_access and vectors.backend == "qdrant"
+    graph_enabled = graph_node_count is not None and graph_node_count > 0
+
+    granted_legs: list[str] = []
+    if settings.allow_direct_access:
+        if grant_vector_directly:
+            granted_legs.append("vector")
+        if graph_enabled:
+            granted_legs.append("graph")
+        if ontology_raw and "rdfxml" in ontology_serializer.available_formats():
+            granted_legs.append("ontology")
+
+    ontology_block: dict[str, Any] = {
+        "enabled": False,
+        "current_version_id": None,
+        "version_label": None,
+        "definition_url": None,
+        "formats": [],
+        "class_count": 0,
+        "property_count": 0,
+        "updated_at": None,
+    }
+    if ontology_raw and ontology_document is not None:
+        version_id = ontology_serializer.ontology_digest(ontology_raw)
+        formats = ontology_serializer.available_formats()
+        updated = row.config.get(CONFIG_ONTOLOGY_UPDATED_AT)
+        ontology_block = {
+            "enabled": True,
+            "current_version_id": version_id,
+            "version_label": ontology_document.version,
+            "definition_url": f"/kbs/{row.kb_id}/ontology/versions/{version_id}",
+            "formats": formats,
+            "class_count": ontology_document.class_count,
+            "property_count": ontology_document.property_count,
+            "updated_at": _normalize_timestamp(updated) or updated_at,
+        }
+
+    modes = list(RETRIEVAL_MODES) if reranker_tier != "degraded" else ["vector"]
+
+    body: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "kb_id": row.kb_id,
+        "name": row.name,
+        "description": _description(row),
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "state": state.state,
+        "state_reason": state.reason,
+        "embedding": _embedding_block(settings, row),
+        "vectors": {
+            "backend": vectors.backend,
+            "endpoint": vectors.endpoint,
+            "collection": vectors.collection,
+            "dimension": vectors.dimension,
+            "distance": vectors.distance,
+            "point_count": vectors.point_count,
+        },
+        "graph": {
+            "enabled": graph_enabled,
+            "backend": "falkordb" if graph_enabled else None,
+            "endpoint": (
+                {
+                    "host": settings.graph_host,
+                    "port": settings.graph_port,
+                    "tls": False,
+                    "username": None,
+                }
+                if graph_enabled
+                else None
+            ),
+            "graph_name": vectors.graph_name if graph_enabled else None,
+            "node_label": GRAPH_NODE_LABEL if graph_enabled else None,
+            "schema_version": GRAPH_SCHEMA_VERSION if graph_enabled else None,
+            "node_count": graph_node_count or 0,
+        },
+        "ontology": ontology_block,
+        "retrieval": {
+            "modes": modes,
+            "default_mode": "vector_rerank" if len(modes) > 1 else "vector",
+            "default_top_k": DEFAULT_TOP_K,
+            "max_top_k": MAX_TOP_K,
+            "max_query_length": MAX_QUERY_LENGTH,
+            "rerank": rerank_block,
+            "supported_filters": list(SUPPORTED_FILTERS),
+        },
+        "access": {
+            "direct_access_allowed": settings.allow_direct_access,
+            "credential": (
+                settings.storage_credential_kind
+                if settings.allow_direct_access
+                else None
+            ),
+            "granted_legs": granted_legs,
+            "notes": _access_notes(vectors, graph_enabled),
+        },
+    }
+
+    digest = _content_digest(body)
+    version = _issue_version(row, digest)
+    etag = _etag(row.kb_id, version, digest)
+    # `version` and `etag` are in the body per the contract but are deliberately
+    # not part of the digested content: a descriptor must not be able to change
+    # its own version by being read, only by its content changing.
+    body = {**body, "version": version, "etag": etag}
+    return Descriptor(
+        kb_id=row.kb_id,
+        body=_in_spec_order(body),
+        index=row,
+        vectors=vectors,
+        state=state.state,
+        state_reason=state.reason,
+        version=version,
+        etag=etag,
+    )
+
+
+#: Field order of ``KbDescriptor`` in the specification. The response is a JSON
+#: object (order is not semantic), but a body that reads in contract order is
+#: easier to compare against the spec by eye and in a diff.
+_DESCRIPTOR_FIELD_ORDER = (
+    "schema_version",
+    "kb_id",
+    "name",
+    "description",
+    "created_at",
+    "updated_at",
+    "version",
+    "etag",
+    "state",
+    "state_reason",
+    "embedding",
+    "vectors",
+    "graph",
+    "ontology",
+    "retrieval",
+    "access",
+)
+
+
+def _in_spec_order(body: dict[str, Any]) -> dict[str, Any]:
+    ordered = {name: body[name] for name in _DESCRIPTOR_FIELD_ORDER if name in body}
+    ordered.update({name: value for name, value in body.items() if name not in ordered})
+    return ordered
+
+
+def _normalize_timestamp(raw: Any) -> Optional[str]:
+    parsed = _parse_timestamp(raw)
+    return _isoformat(parsed) if parsed else None
+
+
+def _description(row: IndexRow) -> Optional[str]:
+    """Operator-supplied description: the explicit key first, then the scenario.
+
+    ``obie_business_scenario`` is the closest thing operators already write, so
+    it stands in for a description instead of inventing a second field they
+    would have to fill in twice.
+    """
+    for key in (CONFIG_DESCRIPTION, CONFIG_BUSINESS_SCENARIO):
+        value = row.config.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _access_notes(vectors: VectorLegFacts, graph_enabled: bool) -> Optional[str]:
+    if vectors.backend == "faiss":
+        return (
+            "向量在 Grove 进程内的 faiss 文件里，没有可直连的端点；"
+            "向量检索只能走 Grove 的 /search、/chat。"
+        )
+    if not graph_enabled:
+        return "图腿本库未启用，graph 查询返回空。"
+    return None
+
+
+def summarize(descriptor: Descriptor) -> dict[str, Any]:
+    """The ``KbSummary`` projection of a descriptor."""
+    body = descriptor.body
+    return {
+        "kb_id": body["kb_id"],
+        "name": body["name"],
+        "description": body["description"],
+        "state": body["state"],
+        "created_at": body["created_at"],
+        "updated_at": body["updated_at"],
+        "version": body["version"],
+    }
