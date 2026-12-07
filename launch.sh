@@ -18,19 +18,41 @@ else
         GR_FILE_ROOT_PATH="/app" KH_SSO_ENABLED=true .venv/bin/uvicorn sso_app:app --host "$GRADIO_SERVER_NAME" --port "$GRADIO_SERVER_PORT"
     else
         # GROVE_SERVE selects what this container runs (see README.grove.md):
-        #   "all"  (default) the Gradio app, as before
+        #   "all"  (default) both surfaces: the Gradio app for people and the
+        #                    knowledge-base API for applications
         #   "ui"             the Gradio app only
         #   "api"            the knowledge-base API only (`python -m ktem.api`),
         #                    for a deployment that serves applications and not
         #                    people. GROVE_API_PORT/GROVE_API_HOST apply.
-        # Anything other than "api" keeps the historical behaviour, so an
-        # existing deployment is unaffected by this setting's absence.
+        #
+        # "all" used to launch only the Gradio app, so the name promised more
+        # than it did: an operator who set it expecting both got no API and no
+        # error. It now really runs both, with the API in the background and the
+        # UI in the foreground so the container's lifecycle follows the UI.
         case "${GROVE_SERVE:-all}" in
             api)
                 echo "GROVE_SERVE=api. Launching the knowledge-base API only..."
                 exec .venv/bin/python -m ktem.api
                 ;;
-            all | ui)
+            all)
+                echo "GROVE_SERVE=all. Launching the API in the background and the UI in the foreground..."
+                # Only start the API when a token is configured. Without one the
+                # API refuses to start (by design), and a deployment that does
+                # not want the API should not get a startup error in its logs
+                # for a surface it never asked for.
+                if [ -n "${GROVE_API_KEY:-}" ]; then
+                    .venv/bin/python -m ktem.api &
+                    API_PID=$!
+                    # Kill the background API when this shell goes away, or it
+                    # outlives the container as an orphan.
+                    trap 'kill "$API_PID" 2>/dev/null' EXIT INT TERM
+                else
+                    echo "GROVE_API_KEY is empty: starting the UI only (set it to also serve the API)."
+                fi
+                ollama serve &
+                .venv/bin/python app.py
+                ;;
+            ui)
                 ollama serve &
                 .venv/bin/python app.py
                 ;;
