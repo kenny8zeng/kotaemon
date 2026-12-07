@@ -148,8 +148,8 @@ docker run -d --name grove -p 7860:7860 \
 | `HF_HUB_OFFLINE`                    | `1`                            | 运行时不联网。镜像已内置 embedding 模型（见下节），离线即可索引；要允许下载用 `-e HF_HUB_OFFLINE=0`                                              |
 | `HF_ENDPOINT`                       | 构建期 `https://hf-mirror.com` | **构建参数**（`--build-arg HF_ENDPOINT=...`），只在拉取内置模型时用；直连 huggingface.co 在本环境被封（P0 证据），换成你的镜像源或 `""` 用库默认 |
 | `GRADIO_SERVER_NAME` / `_PORT`      | `0.0.0.0` / `7860`             | 应用监听地址                                                                                                                                     |
-| `GROVE_SERVE`                       | `all`                          | `all`/`ui` 跑 Gradio；`api` 只跑知识库 API（见「API 服务」一节）                                                                                  |
-| `GROVE_API_HOST` / `GROVE_API_PORT` | `0.0.0.0` / `8081`             | API 监听地址（仅 `GROVE_SERVE=api` 时有意义）                                                                                                     |
+| `GROVE_SERVE`                       | `all`                          | `all`/`ui` 跑 Gradio；`api` 只跑知识库 API（见「API 服务」一节）                                                                                 |
+| `GROVE_API_HOST` / `GROVE_API_PORT` | `0.0.0.0` / `8081`             | API 监听地址（仅 `GROVE_SERVE=api` 时有意义）                                                                                                    |
 
 挂载点：`/app/ktem_app_data`（app sqlite、索引 store、reranker ONNX 工件）与
 `/app/.cache/huggingface`（bge 模型缓存）。启动脚本沿用上游 `launch.sh`；其中的
@@ -250,15 +250,15 @@ Grove 作为**通用本体知识库中间件**对外的稳定边界：`grove-ope
 API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、版本语义都和聊天 UI 的会话不是一回事，
 混在一起会把两者的故障模式绑在一起。
 
-| 端点                             | 作用                                     | 关键点                                                    |
-| -------------------------------- | ---------------------------------------- | --------------------------------------------------------- |
-| `GET /health`                    | 存活 + 各依赖就绪                        | 免鉴权；qdrant/falkordb/index_db/ontology/embedding/reranker/chat 分别报告 |
-| `GET /kbs`                       | 按 token 作用域列库                      | 游标分页、`state` 过滤                                    |
-| `GET /kbs/{kb_id}`               | 描述对象（`KbDescriptor`）               | `ETag` + `If-None-Match` → 304；`version` 是计数器        |
-| `POST /kbs/{kb_id}/search`       | 检索 → `RetrievedChunk` 列表             | 走 `SemanticaRetrievalPipeline`（向量召回 → 可选重排）    |
-| `POST /kbs/{kb_id}/chat`         | 检索 + 生成 + 引文                       | 需要 `GROVE_CHAT_*`；未配置时 503 并点名缺哪些变量         |
-| `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                     | 当前存储的本体就是唯一版本（按内容寻址）                  |
-| `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）            | 默认 `turtle`；`json`/`turtle`/`rdfxml`/`json-ld`          |
+| 端点                                      | 作用                         | 关键点                                                                     |
+| ----------------------------------------- | ---------------------------- | -------------------------------------------------------------------------- |
+| `GET /health`                             | 存活 + 各依赖就绪            | 免鉴权；qdrant/falkordb/index_db/ontology/embedding/reranker/chat 分别报告 |
+| `GET /kbs`                                | 按 token 作用域列库          | 游标分页、`state` 过滤                                                     |
+| `GET /kbs/{kb_id}`                        | 描述对象（`KbDescriptor`）   | `ETag` + `If-None-Match` → 304；`version` 是计数器                         |
+| `POST /kbs/{kb_id}/search`                | 检索 → `RetrievedChunk` 列表 | 走 `SemanticaRetrievalPipeline`（向量召回 → 可选重排）                     |
+| `POST /kbs/{kb_id}/chat`                  | 检索 + 生成 + 引文           | 需要 `GROVE_CHAT_*`；未配置时 503 并点名缺哪些变量                         |
+| `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                 | 当前存储的本体就是唯一版本（按内容寻址）                                   |
+| `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）        | 默认 `turtle`；`json`/`turtle`/`rdfxml`/`json-ld`                          |
 
 ### 启动
 
@@ -286,14 +286,14 @@ docker run -d --name grove-api -p 8081:8081 --env-file grove.env \
 
 完整清单与逐项说明在仓库根的 **`grove.example.env`**（可直接抄用）。分组：
 
-| 组   | 变量                                                                        |
-| ---- | --------------------------------------------------------------------------- |
-| 服务 | `GROVE_API_KEY`（必需）、`GROVE_KB_IDS`、`GROVE_API_HOST/PORT`、`GROVE_VERSION` |
+| 组   | 变量                                                                                                                   |
+| ---- | ---------------------------------------------------------------------------------------------------------------------- |
+| 服务 | `GROVE_API_KEY`（必需）、`GROVE_KB_IDS`、`GROVE_API_HOST/PORT`、`GROVE_VERSION`                                        |
 | 存储 | `KH_SEMANTICA_QDRANT_URL`（必需）、`_API_KEY`、`KH_SEMANTICA_GRAPH_HOST`（必需）/`_PORT`/`_PASSWORD`、`GROVE_INDEX_DB` |
-| 嵌入 | `KH_GROVE_EMBEDDING_PROVIDER`、`_MODEL`、`GROVE_EMBEDDING_DIMENSION`、`_API_BASE/_API_KEY/_REVISION` |
-| 重排 | `KH_SEMANTICA_RERANKER_BACKEND`、`KH_GROVE_RERANK_*`                        |
-| 问答 | `GROVE_CHAT_API_BASE` / `_API_KEY` / `_MODEL`（三个都配才启用 `/chat`）      |
-| 对外 | `GROVE_ALLOW_DIRECT_ACCESS`、`GROVE_ONTOLOGY_BASE_URI`、`GROVE_HEALTH_OPTIONAL` |
+| 嵌入 | `KH_GROVE_EMBEDDING_PROVIDER`、`_MODEL`、`GROVE_EMBEDDING_DIMENSION`、`_API_BASE/_API_KEY/_REVISION`                   |
+| 重排 | `KH_SEMANTICA_RERANKER_BACKEND`、`KH_GROVE_RERANK_*`                                                                   |
+| 问答 | `GROVE_CHAT_API_BASE` / `_API_KEY` / `_MODEL`（三个都配才启用 `/chat`）                                                |
+| 对外 | `GROVE_ALLOW_DIRECT_ACCESS`、`GROVE_ONTOLOGY_BASE_URI`、`GROVE_HEALTH_OPTIONAL`                                        |
 
 **凭证纪律**：所有凭证只从环境变量读；`GROVE_API_KEY` 为空或短于 16 字符**拒绝启动**
 （不允许无鉴权服务）；Qdrant/FalkorDB 的 key 只用于 Grove 自己的连接，描述对象里只报
@@ -340,14 +340,14 @@ docker run -d --name grove-api -p 8081:8081 --env-file grove.env \
 
 ### 显式拒绝（不静默降级）
 
-| 情况                                       | 响应                                                       |
-| ------------------------------------------ | ---------------------------------------------------------- |
-| `include.vectors=true`                     | 400 `invalid_request`（服务只回 chunk 元数据，不回向量）    |
-| `filters.metadata`                         | 400 `invalid_request`（未实现，不假装过滤了）              |
-| `mode` 不在描述对象 `retrieval.modes` 内   | 400 `invalid_request`                                      |
-| 请求的 body 有 spec 未定义字段             | 400 `invalid_request`                                      |
-| 本体 `format` 不可用（rdflib 缺失时的 rdfxml/json-ld） | 406，描述对象的 `ontology.formats` 也不会宣称它 |
-| `/chat` 未配模型                           | 503 `upstream_unavailable`，message 点名缺哪个 `GROVE_CHAT_*` |
+| 情况                                                   | 响应                                                          |
+| ------------------------------------------------------ | ------------------------------------------------------------- |
+| `include.vectors=true`                                 | 400 `invalid_request`（服务只回 chunk 元数据，不回向量）      |
+| `filters.metadata`                                     | 400 `invalid_request`（未实现，不假装过滤了）                 |
+| `mode` 不在描述对象 `retrieval.modes` 内               | 400 `invalid_request`                                         |
+| 请求的 body 有 spec 未定义字段                         | 400 `invalid_request`                                         |
+| 本体 `format` 不可用（rdflib 缺失时的 rdfxml/json-ld） | 406，描述对象的 `ontology.formats` 也不会宣称它               |
+| `/chat` 未配模型                                       | 503 `upstream_unavailable`，message 点名缺哪个 `GROVE_CHAT_*` |
 
 另：`vectors.backend=faiss` 时 `access.granted_legs` **不含** `vector`——faiss 是 Grove 进程内的
 本地文件，外部进程根本连不上，此时路径 B 的向量腿不成立。
