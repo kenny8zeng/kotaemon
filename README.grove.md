@@ -165,15 +165,15 @@ git tag grove-v0.1.2 && git push origin grove-v0.1.2
 API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、版本语义都和聊天 UI 的会话不是
 一回事，混在一起会把两者的故障模式绑在一起。
 
-| 端点                                      | 作用                         | 关键点                                                                     |
-| ----------------------------------------- | ---------------------------- | -------------------------------------------------------------------------- |
-| `GET /health`                             | 存活 + 各依赖就绪            | 免鉴权；qdrant/falkordb/index_db/ontology/embedding/reranker/chat 分别报告 |
-| `GET /kbs`                                | 按 token 作用域列库          | 游标分页、`state` 过滤                                                     |
-| `GET /kbs/{kb_id}`                        | 描述对象（`KbDescriptor`）   | `ETag` + `If-None-Match` → 304；`version` 是计数器                         |
-| `POST /kbs/{kb_id}/search`                | 检索 → `RetrievedChunk` 列表 | 走 `SemanticaRetrievalPipeline`                                            |
-| `POST /kbs/{kb_id}/chat`                  | 检索 + 生成 + 引文           | 需 `GROVE_CHAT_*`；未配置时 503 点名缺哪些变量                             |
-| `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                 | 当前存储的本体就是唯一版本（内容寻址）                                     |
-| `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）        | 默认 `turtle`；`json`/`turtle`/`rdfxml`/`json-ld`                          |
+| 端点                                      | 作用                         | 关键点                                                                                              |
+| ----------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------- |
+| `GET /health`                             | 存活 + 各依赖就绪            | 免鉴权；qdrant/falkordb/index_db/ontology/embedding/reranker/chat 分别报告                          |
+| `GET /kbs`                                | 按 token 作用域列库          | 游标分页、`state` 过滤                                                                              |
+| `GET /kbs/{kb_id}`                        | 描述对象（`KbDescriptor`）   | `ETag` + `If-None-Match` → 304；`version` 是计数器                                                  |
+| `POST /kbs/{kb_id}/search`                | 检索 → `RetrievedChunk` 列表 | 走 `SemanticaRetrievalPipeline`                                                                     |
+| `POST /kbs/{kb_id}/chat`                  | 检索 + 生成 + 引文           | 需 `GROVE_CHAT_*`；未配置时 503 点名缺哪些变量                                                      |
+| `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                 | 当前存储的本体就是唯一版本（内容寻址）                                                              |
+| `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）        | 默认 `turtle`。`json`/`turtle` **总是**可用；`rdfxml`/`json-ld` 需 rdflib，缺失时不列出且请求回 406 |
 
 契约权威是 [grove-openapi.yaml](grove-openapi.yaml)。**接入方请读 [docs/INTEGRATION.md](docs/INTEGRATION.md)**，
 本文只写部署侧。
@@ -213,14 +213,14 @@ token 带 `kb_ids` 作用域；作用域外的库返回 **404 而非 403**，避
 
 ### 显式拒绝（不静默降级）
 
-| 情况                                                   | 响应                                                     |
-| ------------------------------------------------------ | -------------------------------------------------------- |
-| `include.vectors=true`                                 | 400 `invalid_request`（服务只回 chunk 元数据，不回向量） |
-| `filters.metadata`                                     | 400 `invalid_request`（未实现，不假装过滤了）            |
-| `mode` 不在 `retrieval.modes` 内                       | 400 `invalid_request`                                    |
-| 请求 body 有 spec 未定义字段                           | 400 `invalid_request`                                    |
-| 本体 `format` 不可用（rdflib 缺失时的 rdfxml/json-ld） | 406，且 `ontology.formats` 不会宣称它                    |
-| `/chat` 未配模型                                       | 503 `upstream_unavailable`，message 点名缺哪个变量       |
+| 情况                                                        | 响应                                                                                     |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `include.vectors=true`                                      | 400 `invalid_request`（服务只回 chunk 元数据，不回向量）                                 |
+| `filters.metadata`                                          | 400 `invalid_request`（未实现，不假装过滤了）                                            |
+| `mode` 不在 `retrieval.modes` 内                            | 400 `invalid_request`                                                                    |
+| 请求 body 有 spec 未定义字段                                | 400 `invalid_request`                                                                    |
+| 本体 `format` 不可用（`rdfxml`/`json-ld` 在 rdflib 缺失时） | 406，且 `ontology.formats` 不会宣称它。`json`/`turtle` 永远可用（turtle 是自写序列化器） |
+| `/chat` 未配模型                                            | 503 `upstream_unavailable`，message 点名缺哪个变量                                       |
 
 `vectors.backend=faiss` 时 `access.granted_legs` **不含** `vector`——faiss 是 Grove 进程内的
 本地文件，外部进程连不上，此时路径 B 的向量腿不成立。
