@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from . import ontology as ontology_serializer
-from .config import GroveApiSettings, LOCAL_EMBEDDING_DIM
+from .config import LOCAL_EMBEDDING_DIM, GroveApiSettings
 from .errors import GroveError
 from .index_store import (
     CONFIG_BUSINESS_SCENARIO,
@@ -56,8 +56,8 @@ from .index_store import (
     qdrant_collection_facts,
     semantica_collection_name,
     stored_ontology,
+    write_index_config,
 )
-from .index_store import write_index_config
 
 __all__ = [
     "MAX_TOP_K",

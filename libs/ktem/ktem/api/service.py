@@ -546,9 +546,7 @@ class KnowledgeBaseService:
         if not doc_ids:
             return []
         try:
-            from ktem.index.file.semantica.pipelines import (
-                SemanticaRetrievalPipeline,
-            )
+            from ktem.index.file.semantica.pipelines import SemanticaRetrievalPipeline
         except Exception as exc:  # noqa: BLE001 - report, never a bare 500
             raise GroveError(
                 "internal",
