@@ -23,8 +23,10 @@
 跟部署方要 **origin**（每客户独立部署，是配置不是常量）和 **bearer token**（每应用一把）。走 B 还要另拿 Qdrant/FalkorDB 的**存储凭证**——另一套密钥，Grove 只告诉你要不要，不发值。
 
 ````bash
-export GROVE_API_BASE=https://grove.example.internal   # 部署方给
-export GROVE_API_KEY=grove_sk_xxx                      # 部署方给
+# 两个域名不要混：控制台（给人）与 API（给程序）是两个独立入口。
+# 把 /kbs 打到控制台上只会得到 404，/openapi.json 还会返回 UI 自己的路径表。
+export GROVE_API_BASE=https://grove-api.example.internal   # 部署方给，注意是 API 域名
+export GROVE_API_KEY=grove_sk_xxx                          # 部署方给
 
 # 1) 这个 token 能用哪些库；items[].kb_id 是后面所有请求的 id
 curl -s "$GROVE_API_BASE/kbs" -H "Authorization: Bearer $GROVE_API_KEY"
