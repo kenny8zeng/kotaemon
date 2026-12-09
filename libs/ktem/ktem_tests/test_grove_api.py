@@ -16,6 +16,7 @@ about that write.
 from __future__ import annotations
 
 import json
+import pathlib
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional
@@ -353,6 +354,42 @@ def test_scope_hides_existence_behind_404_not_403(client):
         out_of_scope.json()["error"]["message"]
         == never_existed.json()["error"]["message"]
     )
+
+
+def test_contract_is_served_without_a_token(client, monkeypatch, tmp_path):
+    """`/openapi.json` returns the authored contract, not a generated one.
+
+    FastAPI's generated spec is disabled so the repository file stays the single
+    source of truth. A client developer still has to be able to fetch it, so it
+    is public -- and it must list the same paths the service actually serves.
+    """
+    import shutil
+
+    source = pathlib.Path(__file__).resolve().parents[3] / "grove-openapi.yaml"
+    if not source.is_file():
+        pytest.skip("grove-openapi.yaml not present in this checkout")
+    target = tmp_path / "contract.yaml"
+    shutil.copyfile(source, target)
+    monkeypatch.setenv("GROVE_CONTRACT_PATH", str(target))
+
+    response = client.get("/openapi.json")
+
+    assert response.status_code == 200
+    spec = response.json()
+    assert "/kbs/{kb_id}/search" in spec["paths"]
+    assert len(spec["paths"]) == 7
+    # Serving the spec must not open the data endpoints.
+    assert client.get("/kbs").status_code == 401
+
+
+def test_contract_missing_is_404_with_a_pointer(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("GROVE_CONTRACT_PATH", str(tmp_path / "absent.yaml"))
+
+    response = client.get("/openapi.json")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+    assert "grove-openapi.yaml" in response.json()["error"]["message"]
 
 
 def test_health_needs_no_token(client, service):

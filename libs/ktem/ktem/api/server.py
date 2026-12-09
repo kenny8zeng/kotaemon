@@ -16,11 +16,13 @@ contract has one error shape and this app produces only that one.
 from __future__ import annotations
 
 import logging
+import os
 import secrets
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, Header, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from .config import GroveApiSettings, GroveConfigError
 from .errors import GroveError, error_response, new_request_id
@@ -31,14 +33,41 @@ __all__ = ["create_app"]
 
 logger = logging.getLogger(__name__)
 
-#: Endpoints that do not require the bearer token (the contract: health only).
-PUBLIC_PATHS = frozenset({"/health"})
+#: Endpoints that do not require the bearer token.
+#: Paths served without a token. `/health` is a liveness probe that a
+#: supervisor or load balancer has to reach unauthenticated; the spec and its
+#: UIs are public because they describe the contract and carry no data -- they
+#: are already published in the repository, so gating them only stops a client
+#: developer from exploring the API. Data endpoints stay behind the token.
+PUBLIC_PATHS = frozenset(
+    {
+        "/health",
+        "/openapi.json",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+    }
+)
 
 #: Request bodies are capped before parsing: the largest legal body is a search
 #: request with a 2000-char query, so 64 KiB is generous and still bounded.
 MAX_REQUEST_BYTES = 64 * 1024
 
 DESCRIPTOR_CACHE_CONTROL = "private, must-revalidate"
+
+
+def contract_path() -> Path:
+    """Location of the authored contract file.
+
+    In the image it sits at ``/app/grove-openapi.yaml`` (the repository root is
+    copied to ``/app``). ``GROVE_CONTRACT_PATH`` overrides it for a deployment
+    that ships the file somewhere else or does not ship it at all -- in which
+    case ``GET /openapi.json`` answers 404 and points at the repository.
+    """
+    override = os.environ.get("GROVE_CONTRACT_PATH", "").strip()
+    if override:
+        return Path(override)
+    return Path("/app/grove-openapi.yaml")
 
 
 def _error_from(exc: GroveError, request_id: str) -> JSONResponse:
@@ -216,6 +245,56 @@ def create_app(
                 "ETag": service.ontology_etag(kb_id),
                 "Cache-Control": DESCRIPTOR_CACHE_CONTROL,
             },
+        )
+
+    @app.get("/openapi.json", include_in_schema=False)
+    def get_contract() -> Response:
+        """Serve the authored contract verbatim.
+
+        FastAPI's generated spec is disabled on purpose: ``grove-openapi.yaml`` in
+        the repository is the source of truth, and ``scripts/check_grove_api_schema.py``
+        compares the implementation against it. Generating a second document from
+        the route signatures would give two specs that can disagree, and a client
+        author would have no way to tell which one the service actually honours.
+
+        So this returns the authored file itself. What a caller downloads is
+        exactly what was reviewed and what the comparison gate checks.
+        """
+        import yaml
+
+        path = contract_path()
+        if not path.is_file():
+            raise GroveError(
+                "not_found",
+                "the contract file is not present in this deployment "
+                f"({path}); take grove-openapi.yaml from the repository instead",
+            )
+        try:
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:  # noqa: BLE001 - reported, not raised
+            raise GroveError(
+                "internal", f"the contract file could not be read: {exc}"
+            ) from exc
+        return JSONResponse(content=document)
+
+    @app.get("/docs", include_in_schema=False)
+    def get_docs() -> HTMLResponse:
+        """Swagger UI over the authored contract.
+
+        The UI assets come from a CDN, so this page needs a browser with internet
+        access. Importing ``/openapi.json`` into Postman or Insomnia works without
+        it.
+        """
+        css = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"
+        bundle = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"
+        return HTMLResponse(
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<title>Grove API</title>"
+            f"<link rel='stylesheet' href='{css}'>"
+            "</head><body><div id='ui'></div>"
+            f"<script src='{bundle}'></script>"
+            "<script>SwaggerUIBundle({url:'/openapi.json',dom_id:'#ui'});</script>"
+            "</body></html>"
         )
 
     return app
