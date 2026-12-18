@@ -59,6 +59,9 @@ os.chdir(REPO_ROOT)  # theflow resolves flowsettings.py from the cwd
 # local bge-small-zh snapshot resolves from KH_HUB_CACHE (set by flowsettings).
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+# This smoke asserts a qdrant-backed deployment (counts, collection checks);
+# the deployment backend stays an environment value, supplied here when unset.
+os.environ.setdefault("GROVE_VECTOR_BACKEND", "qdrant")
 
 _nltk_cache = (
     Path(sys.prefix)
@@ -224,7 +227,6 @@ def main() -> int:
         MetadataFilters,
         VectorStoreQueryMode,
     )
-    from qdrant_client import QdrantClient
     from sqlalchemy import text as sa_text
     from sqlalchemy.orm import Session
 
@@ -238,14 +240,12 @@ def main() -> int:
     # in-process override below is exactly what the flowsettings example does.
     flowsettings.KH_VECTORSTORE = {
         "__type__": "ktem.index.file.semantica.vectorstore.SemanticaVectorStore",
-        "url": getattr(
-            flowsettings, "KH_SEMANTICA_QDRANT_URL", "http://127.0.0.1:6333"
-        ),
     }
     print(f"[0] KH_VECTORSTORE swapped: {flowsettings.KH_VECTORSTORE}")
 
-    qdrant_url = flowsettings.KH_VECTORSTORE["url"]
-    qdrant = QdrantClient(url=qdrant_url)
+    qdrant_url = getattr(
+        flowsettings, "KH_SEMANTICA_QDRANT_URL", "http://127.0.0.1:6333"
+    )
 
     # -- 1. fresh slate: tables + Qdrant collection + FalkorDB graph -------
     with Session(engine) as session:
@@ -259,8 +259,9 @@ def main() -> int:
         ):
             session.execute(sa_text(f"DROP TABLE IF EXISTS {table}"))
         session.commit()
-    if qdrant.collection_exists(SWAP_COLLECTION):
-        qdrant.delete_collection(SWAP_COLLECTION)
+    # drop() removes every vector through the adapter (no backend admin API),
+    # so the swap collection is emptied before the run.
+    SemanticaVectorStore(collection_name=SWAP_COLLECTION).drop()
     drop_graph(SWAP_COLLECTION)
     drop_graph(f"kh_index_{TASK_C_INDEX_ID}")
     print(f"[1] fresh slate done (tables, Qdrant {SWAP_COLLECTION!r}, graphs)")
@@ -370,20 +371,24 @@ def main() -> int:
     # -- 6. direct VS contract probes ---------------------------------------
     query_vec = embedding_models_manager["local_bge_zh"].invoke(QUERIES[0])[0].embedding
 
-    embs, scores, hit_ids = vs.query(query_vec, top_k=6)
-    assert len(embs) == len(scores) == len(hit_ids) == 6, "triple not aligned"
+    # The corpus may hold fewer chunks than the probe asks for; the triple must
+    # still be aligned and complete up to the number of stored vectors.
+    probe_k = min(6, n_vector_rows)
+    embs, scores, hit_ids = vs.query(query_vec, top_k=probe_k)
+    assert len(embs) == len(scores) == len(hit_ids) == probe_k, "triple not aligned"
     assert all(len(e) == len(query_vec) for e in embs), "embedding dim mismatch"
-    assert all(s > 0 for s in scores), "cosine scores should be > 0"
-    print(f"[6] query triple aligned: 6 hits, scores>0, ids={len(hit_ids)}")
+    assert all(s > 0 for s in scores), "similarity scores should be > 0"
+    print(
+        f"[6] query triple aligned: {probe_k} hits, scores>0, ids={len(hit_ids)}"
+    )
 
     def file_ids_of(point_ids: list[str]) -> set:
-        records = qdrant.retrieve(
-            collection_name=SWAP_COLLECTION,
-            ids=point_ids,
-            with_payload=True,
-            with_vectors=False,
-        )
-        return {(r.payload or {}).get("file_id") for r in records}
+        # The Index table ledger maps chunk ids back to their owning file_id.
+        return {
+            file_id
+            for file_id, chunk_ids in rows_by_file.items()
+            if set(chunk_ids) & set(point_ids)
+        }
 
     file_a, file_b = file_ids[0], file_ids[1]
     n_a, n_b = len(rows_by_file[file_a]), len(rows_by_file[file_b])
@@ -501,9 +506,9 @@ def main() -> int:
 
     # -- 9. index deletion (official on_delete -> VS.drop) ------------------
     index.on_delete()
-    assert not qdrant.collection_exists(SWAP_COLLECTION), "Qdrant collection survived"
+    assert vs.count() == 0, "vectors survived on_delete"
     assert graph_chunk_count(SWAP_COLLECTION) == 0, "graph nodes survived on_delete"
-    print(f"[9] on_delete: Qdrant collection + FalkorDB graph {SWAP_COLLECTION!r} gone")
+    print(f"[9] on_delete: vectors + FalkorDB graph {SWAP_COLLECTION!r} empty")
 
     # -- 10. r2a leftover #2: SemanticaFileIndex.on_delete clears the graph --
     from ktem.index.file.semantica import SemanticaFileIndex
@@ -535,15 +540,25 @@ def main() -> int:
     tc_store_dir = semantica_store_dir(tc_collection)
     n_tc_graph = graph_chunk_count(tc_collection, collection=tc_collection)
     assert n_tc_graph > 0, "Task C: no graph nodes after indexing"
-    assert Path(tc_store_dir).exists(), "Task C: faiss store dir missing"
+    backend = os.environ.get("GROVE_VECTOR_BACKEND", "")
+    if backend == "faiss":
+        assert Path(tc_store_dir).exists(), "Task C: faiss store dir missing"
+    else:
+        # Server backends keep their vectors in the backend, never on disk.
+        assert not Path(tc_store_dir).exists(), "Task C: unexpected store dir"
     print(f"[10] SemanticaFileIndex indexed 1 file: {n_tc_graph} graph nodes")
 
     tc_index.on_delete()
-    assert not Path(tc_store_dir).exists(), "Task C: faiss store dir survived"
+    if backend == "faiss":
+        assert not Path(tc_store_dir).exists(), "Task C: faiss store dir survived"
+    else:
+        assert (
+            SemanticaVectorStore(collection_name=tc_collection).count() == 0
+        ), "Task C: vectors survived on_delete"
     assert (
         graph_chunk_count(tc_collection, collection=tc_collection) == 0
     ), "Task C: GroveChunk nodes survived on_delete"
-    print("[10] SemanticaFileIndex.on_delete: faiss dir gone, graph clean")
+    print("[10] SemanticaFileIndex.on_delete: vector leg + graph clean")
 
     print("\nSMOKE OK: core swap end-to-end passed")
     print(json.dumps(report, ensure_ascii=False))

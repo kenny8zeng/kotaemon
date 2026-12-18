@@ -101,12 +101,12 @@ KH_DOCSTORE = {
     "path": str(KH_USER_DATA_DIR / "docstore"),
 }
 KH_VECTORSTORE = {
-    # Grove P2a r2b "core swap" example: uncomment the two lines below to give
-    # standard File Collections Semantica storage in place (Qdrant vectors +
-    # FalkorDB GroveChunk mirror, collection name stays index_{id}). Default
-    # stays Chroma; the Semantica Collection index type is unaffected either way.
+    # Grove P2a r2b "core swap" example: uncomment the line below to give
+    # standard File Collections Semantica storage in place (the deployment's
+    # GROVE_VECTOR_BACKEND vectors + FalkorDB GroveChunk mirror, collection
+    # name stays index_{id}). Default stays Chroma; the Semantica Collection
+    # index type is unaffected either way.
     # "__type__": "ktem.index.file.semantica.vectorstore.SemanticaVectorStore",
-    # "url": KH_SEMANTICA_QDRANT_URL,
     # "__type__": "kotaemon.storages.LanceDBVectorStore",
     "__type__": "kotaemon.storages.ChromaVectorStore",
     # "__type__": "kotaemon.storages.MilvusVectorStore",
@@ -375,9 +375,9 @@ KH_SEMANTICA_URL = config("KH_SEMANTICA_URL", default="http://127.0.0.1:8000")
 KH_SEMANTICA_GRAPH_HOST = config("KH_SEMANTICA_GRAPH_HOST", default="127.0.0.1")
 KH_SEMANTICA_GRAPH_PORT = config("KH_SEMANTICA_GRAPH_PORT", default=6379, cast=int)
 
-# Qdrant target of the SemanticaVectorStore "core swap" (P2a r2b): standard
-# File Collections store their vectors here when KH_VECTORSTORE points at
-# ktem.index.file.semantica.vectorstore.SemanticaVectorStore.
+# Qdrant connection of this deployment (docs/VECTOR_BACKEND.md §2), used by
+# every index type when GROVE_VECTOR_BACKEND=qdrant -- including standard File
+# Collections whose KH_VECTORSTORE points at the SemanticaVectorStore adapter.
 KH_SEMANTICA_QDRANT_URL = config(
     "KH_SEMANTICA_QDRANT_URL", default="http://127.0.0.1:6333"
 )
