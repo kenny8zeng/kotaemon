@@ -23,6 +23,7 @@ __all__ = [
     "LOCAL_EMBEDDING_DIM",
     "LOCAL_EMBEDDING_MODEL",
     "MIN_API_KEY_LENGTH",
+    "VECTOR_BACKENDS",
     "GroveApiSettings",
     "GroveConfigError",
 ]
@@ -42,6 +43,24 @@ LOCAL_EMBEDDING_DIM = 512
 #: Shortest accepted bearer token. A shorter one is trivially guessable, and a
 #: service that looks authenticated is worse than one that refuses to start.
 MIN_API_KEY_LENGTH = 16
+
+#: Deployment-wide vector backend whitelist (``GROVE_VECTOR_BACKEND``), sorted.
+#: Same list as semantica's ``VectorStore.SUPPORTED_BACKENDS``; repeated here for
+#: the same reason as the embedding defaults above -- this module stays
+#: importable without the semantica import chain -- and
+#: ``ktem_tests/test_grove_api.py`` asserts the two never diverge. The running
+#: code resolves the backend through
+#: ``ktem.index.file.semantica.vector_backend.vector_backend_name``.
+VECTOR_BACKENDS: tuple[str, ...] = (
+    "faiss",
+    "inmemory",
+    "milvus",
+    "pgvector",
+    "pinecone",
+    "qdrant",
+    "sqlite",
+    "weaviate",
+)
 
 #: Fallback base URI for ontologies that carry no ``base_uri`` of their own.
 DEFAULT_ONTOLOGY_BASE_URI = "https://grove.example.org/ontology/"
@@ -93,6 +112,11 @@ class GroveApiSettings:
     api_key: str = ""
     #: Knowledge bases this token may see; empty means the whole deployment.
     kb_scope: tuple[str, ...] = ()
+
+    # --- vector backend ---------------------------------------------------
+    #: Deployment-wide vector backend (``GROVE_VECTOR_BACKEND``): one value for
+    #: every kb and every index type. Required -- see :meth:`problems`.
+    vector_backend: str = ""
 
     # --- storage legs -----------------------------------------------------
     qdrant_url: str = ""
@@ -158,6 +182,7 @@ class GroveApiSettings:
         return cls(
             api_key=_env("GROVE_API_KEY", ""),
             kb_scope=scope,
+            vector_backend=_env("GROVE_VECTOR_BACKEND", ""),
             qdrant_url=_env("KH_SEMANTICA_QDRANT_URL", ""),
             qdrant_api_key=_env("KH_SEMANTICA_QDRANT_API_KEY", ""),
             graph_host=_env("KH_SEMANTICA_GRAPH_HOST", ""),
@@ -236,6 +261,17 @@ class GroveApiSettings:
             found.append(
                 f"GROVE_API_KEY is too short ({len(self.api_key)} chars, "
                 f"need >= {MIN_API_KEY_LENGTH})"
+            )
+        if not self.vector_backend:
+            found.append(
+                "GROVE_VECTOR_BACKEND is empty: set this deployment's vector "
+                "backend to one of " + ", ".join(VECTOR_BACKENDS)
+            )
+        elif self.vector_backend not in VECTOR_BACKENDS:
+            found.append(
+                f"GROVE_VECTOR_BACKEND={self.vector_backend!r} is not a supported "
+                "vector backend; supported backends are: "
+                f"{', '.join(VECTOR_BACKENDS)}"
             )
         if not self.qdrant_url:
             found.append("KH_SEMANTICA_QDRANT_URL is empty")

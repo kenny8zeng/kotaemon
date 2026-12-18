@@ -288,6 +288,7 @@ def settings() -> GroveApiSettings:
     return GroveApiSettings(
         api_key=API_KEY,
         kb_scope=("2", "5"),
+        vector_backend="qdrant",
         qdrant_url="http://qdrant.test:6333",
         graph_host="falkordb.test",
         graph_port=6379,
@@ -1013,6 +1014,7 @@ def _offline_settings(tmp_path: Path, **overrides: Any) -> GroveApiSettings:
     """Settings whose legs are local files only, so nothing is contacted."""
     return GroveApiSettings(
         api_key=API_KEY,
+        vector_backend="qdrant",
         qdrant_url="http://127.0.0.1:1",  # refused immediately; see monkeypatch
         graph_host="127.0.0.1",
         graph_port=1,
@@ -1179,6 +1181,137 @@ def test_storage_credential_is_a_kind_never_a_value():
 
     assert settings.storage_credential_kind == "api_key"
     assert "super-secret" not in settings.storage_credential_kind
+
+
+def test_settings_refuse_to_serve_without_a_vector_backend():
+    settings = GroveApiSettings(
+        api_key=API_KEY, qdrant_url="http://q:6333", graph_host="g"
+    )
+
+    problems = [p for p in settings.problems() if "GROVE_VECTOR_BACKEND" in p]
+    assert len(problems) == 1
+    assert "empty" in problems[0]
+
+
+def test_settings_refuse_an_unknown_vector_backend():
+    settings = GroveApiSettings(
+        api_key=API_KEY,
+        qdrant_url="http://q:6333",
+        graph_host="g",
+        vector_backend="chroma",
+    )
+
+    problems = [p for p in settings.problems() if "GROVE_VECTOR_BACKEND" in p]
+    assert len(problems) == 1
+    assert "chroma" in problems[0]
+    for name in ("faiss", "qdrant", "sqlite", "weaviate"):
+        assert name in problems[0]
+
+
+def test_settings_accept_a_whitelisted_vector_backend():
+    settings = GroveApiSettings(
+        api_key=API_KEY,
+        qdrant_url="http://q:6333",
+        graph_host="g",
+        vector_backend="qdrant",
+    )
+
+    assert settings.problems() == []
+
+
+def _vector_backend_module():
+    from ktem.index.file.semantica import vector_backend
+
+    return vector_backend
+
+
+def _clear_vector_backend_setting(monkeypatch) -> None:
+    """No ambient ``GROVE_VECTOR_BACKEND`` from the environment or ``.env``."""
+    from theflow.settings import settings as flowsettings
+
+    monkeypatch.delenv("GROVE_VECTOR_BACKEND", raising=False)
+    monkeypatch.setattr(flowsettings, "GROVE_VECTOR_BACKEND", "", raising=False)
+
+
+def test_vector_backend_name_requires_the_variable(monkeypatch):
+    vector_backend = _vector_backend_module()
+    _clear_vector_backend_setting(monkeypatch)
+
+    with pytest.raises(ValueError) as excinfo:
+        vector_backend.vector_backend_name()
+
+    assert "GROVE_VECTOR_BACKEND" in str(excinfo.value)
+
+
+def test_vector_backend_name_rejects_an_unknown_value(monkeypatch):
+    vector_backend = _vector_backend_module()
+    _clear_vector_backend_setting(monkeypatch)
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "chroma")
+
+    with pytest.raises(ValueError) as excinfo:
+        vector_backend.vector_backend_name()
+
+    message = str(excinfo.value)
+    assert "chroma" in message
+    for name in vector_backend.supported_vector_backends():
+        assert name in message
+
+
+def test_vector_backend_name_prefers_the_environment(monkeypatch):
+    """Environment beats ``.env`` (flowsettings), and both are accepted."""
+    from theflow.settings import settings as flowsettings
+
+    vector_backend = _vector_backend_module()
+    _clear_vector_backend_setting(monkeypatch)
+    monkeypatch.setattr(flowsettings, "GROVE_VECTOR_BACKEND", "faiss", raising=False)
+
+    assert vector_backend.vector_backend_name() == "faiss"
+
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "qdrant")
+    assert vector_backend.vector_backend_name() == "qdrant"
+
+
+def test_vector_backend_name_is_one_of_the_supported_backends():
+    vector_backend = _vector_backend_module()
+
+    wanted = (
+        "faiss",
+        "inmemory",
+        "milvus",
+        "pgvector",
+        "pinecone",
+        "qdrant",
+        "sqlite",
+        "weaviate",
+    )
+    listed = tuple(vector_backend.VECTOR_BACKENDS)
+    returned = vector_backend.supported_vector_backends()
+    assert listed == wanted
+    assert returned == wanted
+    assert vector_backend.collection_name_for("2") == "kh_index_2"
+    assert vector_backend.collection_name_for(5) == "kh_index_5"
+
+
+def test_vector_backends_match_semantica_supported_backends():
+    """The whitelist is semantica's, and the API copy must not drift from it."""
+    import importlib
+
+    from ktem.api.config import VECTOR_BACKENDS as api_whitelist
+    from ktem.index.file.semantica.syspath import ensure_semantica_importable
+    from ktem.index.file.semantica.vector_backend import VECTOR_BACKENDS
+
+    if not ensure_semantica_importable():
+        pytest.skip("semantica sidecar venv not present")
+    # The sidecar lives on sys.path only after ensure_semantica_importable(), so
+    # the import is dynamic and the static analyser cannot resolve it.
+    try:
+        vector_store = importlib.import_module("semantica.vector_store")
+    except ImportError as exc:  # pragma: no cover - sidecar broken
+        pytest.skip(f"semantica not importable: {exc}")
+    supported = set(vector_store.VectorStore.SUPPORTED_BACKENDS)
+
+    assert set(VECTOR_BACKENDS) == supported
+    assert set(api_whitelist) == supported
 
 
 def test_local_embedding_defaults_match_the_pipeline():

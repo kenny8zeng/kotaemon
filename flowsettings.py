@@ -382,6 +382,12 @@ KH_SEMANTICA_QDRANT_URL = config(
     "KH_SEMANTICA_QDRANT_URL", default="http://127.0.0.1:6333"
 )
 
+# Vector backend of this deployment (docs/VECTOR_BACKEND.md): one backend for
+# every knowledge base and every index type. REQUIRED -- empty or unknown stops
+# the service instead of falling back to a built-in backend. Whitelist:
+# ktem/index/file/semantica/vector_backend.py.
+GROVE_VECTOR_BACKEND = config("GROVE_VECTOR_BACKEND", default="")
+
 # Reranker backend of the Semantica index type: "onnx" (default, local fp32
 # artifact), "torch" (local CrossEncoder), or "api" (customer
 # OpenAI-compatible /rerank endpoint, KH_GROVE_RERANK_* below). "api" degrades
