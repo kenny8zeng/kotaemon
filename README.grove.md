@@ -184,7 +184,8 @@ API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、
 | `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                 | 当前存储的本体就是唯一版本（内容寻址）                                                              |
 | `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）        | 默认 `turtle`。`json`/`turtle` **总是**可用；`rdfxml`/`json-ld` 需 rdflib，缺失时不列出且请求回 406 |
 
-契约权威是 [grove-openapi.yaml](grove-openapi.yaml)。**接入方请读 [docs/INTEGRATION.md](docs/INTEGRATION.md)**，
+契约权威是 [grove-openapi.yaml](grove-openapi.yaml)。**接入方请读 [docs/INTEGRATION.md](docs/INTEGRATION.md)**
+（完整接入指南：两个入口、鉴权、端点表、状态与错误码、路径 A/B 选型与 semantica 实例用法），
 本文只写部署侧。
 
 ### 鉴权与凭证
