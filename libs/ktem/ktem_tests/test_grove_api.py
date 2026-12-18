@@ -1314,6 +1314,226 @@ def test_vector_backends_match_semantica_supported_backends():
     assert set(api_whitelist) == supported
 
 
+def _clear_qdrant_settings(monkeypatch) -> None:
+    """No ambient Qdrant connection from the environment or ``.env``."""
+    from theflow.settings import settings as flowsettings
+
+    monkeypatch.delenv("KH_SEMANTICA_QDRANT_URL", raising=False)
+    monkeypatch.delenv("KH_SEMANTICA_QDRANT_API_KEY", raising=False)
+    monkeypatch.setattr(flowsettings, "KH_SEMANTICA_QDRANT_URL", "", raising=False)
+    monkeypatch.setattr(flowsettings, "KH_SEMANTICA_QDRANT_API_KEY", "", raising=False)
+
+
+class _FixedEmbedder:
+    """Injected embedder: proves the seam is used without loading a model."""
+
+    def __init__(self, dimension: int):
+        self.dimension = dimension
+
+    def generate_embeddings(self, text):
+        return [1.0] * self.dimension
+
+
+def _fake_qdrant_vector_store(monkeypatch, captured: dict[str, Any]):
+    """Replace semantica's VectorStore so the qdrant branch never dials out."""
+    import importlib
+
+    vsv = importlib.import_module("semantica.vector_store.vector_store")
+
+    class _FakeVectorStore:
+        def __init__(self, backend=None, config=None):
+            captured["backend"] = backend
+            captured["config"] = config
+            # Read through the module the factory substitutes, like the real
+            # constructor does, so the test sees the injected embedder.
+            captured["injected_embedder"] = vsv.EmbeddingGenerator()
+            self._backend_store = None
+
+    monkeypatch.setattr(vsv, "VectorStore", _FakeVectorStore)
+    return vsv
+
+
+def test_build_vector_store_fails_when_the_backend_is_unset(monkeypatch):
+    vector_backend = _vector_backend_module()
+    _clear_vector_backend_setting(monkeypatch)
+
+    with pytest.raises(ValueError, match="GROVE_VECTOR_BACKEND"):
+        vector_backend.build_vector_store(
+            collection_name="kh_index_1", dimension=8, embedder=_FixedEmbedder(8)
+        )
+
+
+def test_build_vector_store_rejects_an_unknown_backend(monkeypatch):
+    vector_backend = _vector_backend_module()
+    _clear_vector_backend_setting(monkeypatch)
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "chroma")
+
+    with pytest.raises(ValueError, match="chroma") as excinfo:
+        vector_backend.build_vector_store(
+            collection_name="kh_index_1", dimension=8, embedder=_FixedEmbedder(8)
+        )
+
+    assert "GROVE_VECTOR_BACKEND" in str(excinfo.value)
+
+
+def test_build_vector_store_refuses_whitelisted_backends_not_wired(monkeypatch):
+    """White-listed != wired: an unwired backend must not fall back to faiss."""
+    vector_backend = _vector_backend_module()
+    unwired = set(vector_backend.VECTOR_BACKENDS) - set(vector_backend.WIRED_BACKENDS)
+    assert unwired
+    assert set(vector_backend.WIRED_BACKENDS) <= set(vector_backend.VECTOR_BACKENDS)
+
+    for name in sorted(unwired):
+        _clear_vector_backend_setting(monkeypatch)
+        monkeypatch.setenv("GROVE_VECTOR_BACKEND", name)
+        with pytest.raises(NotImplementedError) as excinfo:
+            vector_backend.build_vector_store(
+                collection_name="kh_index_1", dimension=8, embedder=_FixedEmbedder(8)
+            )
+        message = str(excinfo.value)
+        assert name in message
+        assert "whitelisted" in message
+        assert "not wired" in message
+
+
+def test_build_vector_store_builds_faiss_with_the_injected_embedder(monkeypatch):
+    import importlib
+
+    from ktem.index.file.semantica.syspath import ensure_semantica_importable
+
+    if not ensure_semantica_importable():
+        pytest.skip("semantica sidecar venv not present")
+    vector_backend = _vector_backend_module()
+    _clear_vector_backend_setting(monkeypatch)
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "faiss")
+    vsv = importlib.import_module("semantica.vector_store.vector_store")
+    original_generator = vsv.EmbeddingGenerator
+    embedder = _FixedEmbedder(8)
+
+    store = vector_backend.build_vector_store(
+        collection_name="kh_index_3", dimension=8, embedder=embedder
+    )
+
+    assert store.backend == "faiss"
+    assert store.dimension == 8
+    assert store.embedder is embedder
+    assert vsv.EmbeddingGenerator is original_generator
+
+
+def test_build_vector_store_builds_qdrant_from_the_deployment(monkeypatch):
+    from ktem.index.file.semantica.syspath import ensure_semantica_importable
+
+    if not ensure_semantica_importable():
+        pytest.skip("semantica sidecar venv not present")
+    vector_backend = _vector_backend_module()
+    _clear_vector_backend_setting(monkeypatch)
+    _clear_qdrant_settings(monkeypatch)
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "qdrant")
+    monkeypatch.setenv("KH_SEMANTICA_QDRANT_URL", "http://qdrant.invalid:6333")
+    captured: dict[str, Any] = {}
+    _fake_qdrant_vector_store(monkeypatch, captured)
+    embedder = _FixedEmbedder(8)
+
+    store = vector_backend.build_vector_store(
+        collection_name="kh_index_7", dimension=8, embedder=embedder
+    )
+
+    assert store is not None
+    assert captured["backend"] == "qdrant"
+    assert captured["config"] == {
+        "url": "http://qdrant.invalid:6333",
+        "collection_name": "kh_index_7",
+        "dimension": 8,
+    }
+    assert captured["injected_embedder"] is embedder
+
+    monkeypatch.setenv("KH_SEMANTICA_QDRANT_API_KEY", "placeholder-key")
+    captured.clear()
+    vector_backend.build_vector_store(
+        collection_name="kh_index_7", dimension=8, embedder=embedder
+    )
+    assert captured["config"]["api_key"] == "placeholder-key"
+
+
+def test_qdrant_store_config_requires_the_url(monkeypatch):
+    vector_backend = _vector_backend_module()
+    _clear_qdrant_settings(monkeypatch)
+
+    with pytest.raises(ValueError, match="KH_SEMANTICA_QDRANT_URL"):
+        vector_backend.qdrant_store_config("kh_index_1", 8)
+
+
+def _fake_pipelines_store(monkeypatch):
+    """Replace semantica's VectorStore for ``pipelines._get_vector_store``."""
+    import importlib
+
+    from ktem.index.file.semantica import pipelines
+
+    if not pipelines.ensure_semantica_importable():
+        pytest.skip("semantica sidecar venv not present")
+    vsv = importlib.import_module("semantica.vector_store.vector_store")
+    created: list[Any] = []
+
+    class _FakeStore:
+        def __init__(self, backend=None, config=None):
+            self.backend = backend
+            self.config = config or {}
+            self.dimension = self.config.get("dimension", 0)
+            self.embedder = None
+            self.loads: list[str] = []
+            self.saves: list[str] = []
+            self._backend_store = None
+            created.append(self)
+
+        def load(self, path):
+            self.loads.append(path)
+
+        def save(self, path):
+            self.saves.append(path)
+
+    monkeypatch.setattr(vsv, "VectorStore", _FakeStore)
+    monkeypatch.setattr(pipelines, "_semantica_stores", {})
+    monkeypatch.setattr(pipelines, "_semantica_verified_stores", set())
+    monkeypatch.setattr(
+        pipelines, "_build_embedder", lambda: (_FixedEmbedder(8), 8)
+    )
+    return pipelines, created
+
+
+def test_get_vector_store_persists_only_on_faiss(monkeypatch, tmp_path):
+    from theflow.settings import settings as flowsettings
+
+    pipelines, created = _fake_pipelines_store(monkeypatch)
+    _clear_vector_backend_setting(monkeypatch)
+    _clear_qdrant_settings(monkeypatch)
+    monkeypatch.setenv("KH_SEMANTICA_QDRANT_URL", "http://qdrant.invalid:6333")
+    monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path))
+
+    # qdrant: no local directory is loaded or written, and the store is cached
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "qdrant")
+    qdrant_store = pipelines._get_vector_store("kh_index_42")
+    assert pipelines._get_vector_store("kh_index_42") is qdrant_store
+    assert qdrant_store.backend == "qdrant"
+    assert qdrant_store.config["collection_name"] == "kh_index_42"
+    assert qdrant_store.loads == []
+    pipelines._persist_vector_store(qdrant_store, "kh_index_42")
+    assert qdrant_store.saves == []
+    assert not Path(pipelines.semantica_store_dir("kh_index_42")).exists()
+
+    # faiss: loads the saved store when its dimension matches, and saves back
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "faiss")
+    store_path = Path(pipelines.semantica_store_dir("kh_index_43"))
+    store_path.mkdir(parents=True)
+    (store_path / "store_data.json").write_text('{"dimension": 8}')
+    faiss_store = pipelines._get_vector_store("kh_index_43")
+    assert faiss_store.backend == "faiss"
+    assert faiss_store.loads == [str(store_path)]
+    pipelines._persist_vector_store(faiss_store, "kh_index_43")
+    assert faiss_store.saves == [str(store_path)]
+    # the two backends never share a cache entry for the same collection
+    assert len(created) == 2
+
+
 def test_local_embedding_defaults_match_the_pipeline():
     """The dimension here decides ``migration_pending``; it must not drift."""
     from ktem.api.config import LOCAL_EMBEDDING_DIM, LOCAL_EMBEDDING_MODEL

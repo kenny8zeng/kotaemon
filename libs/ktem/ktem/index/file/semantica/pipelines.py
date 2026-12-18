@@ -12,7 +12,9 @@ Architecture (fixed by the P1a direction, do not re-architect):
            ``KH_GROVE_EMBEDDING_PROVIDER`` -- local sentence-transformers
            BAAI/bge-small-zh-v1.5 (512-dim, default) or the configured
            OpenAI-compatible /embeddings endpoint (see api_models.py) -- +
-           VectorStore (backend=faiss), persisted under
+           VectorStore for the deployment backend (GROVE_VECTOR_BACKEND, see
+           vector_backend.py): qdrant in the per-index collection kh_index_{id},
+           or faiss persisted under
            ``KH_USER_DATA_DIR/semantica/<collection>[-<provider>-<model>]``;
         b) library-form FalkorDB graph leg (P2a r2a): one ``GroveChunk`` node per
            chunk, MERGEd by ``biz_id = {collection}:{file_id}:{chunk_id}`` via
@@ -58,6 +60,7 @@ from .reranker_assets import (
     reranker_state,
 )
 from .syspath import ensure_semantica_importable
+from .vector_backend import build_vector_store, vector_backend_name
 
 # Make the sidecar venv importable as soon as this index type is loaded. Cheap
 # (sys.path append); the semantica import itself stays lazy in the helpers below.
@@ -143,12 +146,12 @@ RETURN count(n)
 # Reentrant: handle_chunks_vectorstore/delete_file hold it across a
 # _get_vector_store call, which itself acquires it.
 _semantica_lock = threading.RLock()
-# process-wide cache: store_path -> loaded VectorStore (embeds its EmbeddingGenerator).
-# Without it every call would reload the sentence-transformers model (~8s).
-_semantica_stores: dict[str, Any] = {}
-# store paths whose embedder passed the probe in this process, so the index and
+# process-wide cache: (backend, collection) -> loaded VectorStore (embeds its
+# EmbeddingGenerator). Without it every call would reload the model (~8s).
+_semantica_stores: dict[tuple[str, str], Any] = {}
+# store keys whose embedder passed the probe in this process, so the index and
 # retrieval entry points verify once instead of once per file / per query.
-_semantica_verified_stores: set[str] = set()
+_semantica_verified_stores: set[tuple[str, str]] = set()
 # process-wide cache: (model name, max_length, backend) -> loaded reranker
 # (model load ~10s). max_length is part of the key because it is fixed at
 # construction. The api backend has no max_length, so it caches under 0.
@@ -335,20 +338,26 @@ def _require_embedder_success(vector_store: Any) -> None:
     vector_store.embed_batch = embed_batch
 
 
-def _get_vector_store(store_path: str):
-    """Load (or create) the persistent semantica vector store for an index.
+def _get_vector_store(collection_name: str):
+    """Load (or create) the deployment's semantica vector store for a collection.
 
     Must be called after :func:`ensure_semantica_importable`; imports semantica
     from the sidecar venv lazily so app startup never pays the import cost.
-    Instances are cached per store path (model load is expensive).
+    Instances are cached per (backend, collection), so the embedder model loads
+    once per process.
 
-    A store whose saved vectors have a different dimension than the active
-    embedder (e.g. the embedding model behind the API changed) is not loaded:
-    the faiss index would reject the query vectors, so it is rebuilt empty with
-    a warning and the files have to be re-indexed.
+    Only faiss keeps its vectors in a local directory: the store is loaded from
+    ``semantica_store_dir(collection_name)``, and one whose saved vectors have a
+    different dimension than the active embedder (e.g. the embedding model
+    behind the API changed) is not loaded -- the faiss index would reject the
+    query vectors, so it is rebuilt empty with a warning and the files have to
+    be re-indexed. Server backends (qdrant) already hold their vectors and are
+    neither saved nor loaded on disk.
     """
     with _semantica_lock:
-        cached = _semantica_stores.get(store_path)
+        backend = vector_backend_name()
+        cache_key = (backend, collection_name)
+        cached = _semantica_stores.get(cache_key)
         if cached is not None:
             return cached
 
@@ -360,7 +369,12 @@ def _get_vector_store(store_path: str):
             )
 
         embedder, dimension = _build_embedder()
-        stored_dimension = _persisted_embedding_dimension(store_path)
+        store_path = (
+            semantica_store_dir(collection_name) if backend == "faiss" else None
+        )
+        stored_dimension = (
+            _persisted_embedding_dimension(store_path) if store_path else None
+        )
         if stored_dimension is not None and stored_dimension != dimension:
             logger.warning(
                 "semantica store %s holds %d-dim vectors but the %s embedder "
@@ -372,41 +386,49 @@ def _get_vector_store(store_path: str):
                 dimension,
             )
             stored_dimension = None
-        vector_store = _construct_vector_store(dimension, embedder)
-        if stored_dimension == dimension:
+        vector_store = _construct_vector_store(
+            collection_name=collection_name, dimension=dimension, embedder=embedder
+        )
+        if store_path is not None and stored_dimension == dimension:
             vector_store.load(store_path)
         vector_store.embedder = embedder
         _require_embedder_success(vector_store)
 
-        _semantica_stores[store_path] = vector_store
+        _semantica_stores[cache_key] = vector_store
         return vector_store
 
 
-def _construct_vector_store(dimension: int, embedder):
-    """Build a semantica VectorStore without paying for its default embedder.
+def _construct_vector_store(collection_name: str, dimension: int, embedder):
+    """Build the deployment's vector store through the shared factory.
 
-    ``VectorStore.__init__`` unconditionally constructs its own
-    ``EmbeddingGenerator()``, whose default is FastEmbed's bge-small-en-v1.5.
-    In an offline container that is ~39s of download retries (3+9+27) before it
-    gives up and falls back, and the result is discarded one line later when the
-    caller assigns the embedder it actually wants. The first query of every
-    process paid that cost.
-
-    Substituting the generator for the duration of the constructor is the only
-    seam semantica exposes: the embedder is a public attribute, but it is only
-    assigned after the expensive default has already been built.
+    No backend is pinned here: ``vector_backend.build_vector_store`` picks the
+    one ``GROVE_VECTOR_BACKEND`` selects and owns the default-embedder seam.
+    That seam exists because ``VectorStore.__init__`` unconditionally constructs
+    its own ``EmbeddingGenerator()`` (FastEmbed's bge-small-en-v1.5), which in
+    an offline container is ~39s of download retries (3+9+27) before it gives
+    up and falls back -- and the result is discarded one line later when the
+    caller assigns the embedder it actually wants.
     """
-    from semantica.vector_store import vector_store as vsv
-
-    original = vsv.EmbeddingGenerator
-    vsv.EmbeddingGenerator = lambda *args, **kwargs: embedder
-    try:
-        return vsv.VectorStore(backend="faiss", config={"dimension": dimension})
-    finally:
-        vsv.EmbeddingGenerator = original
+    return build_vector_store(
+        collection_name=collection_name, dimension=dimension, embedder=embedder
+    )
 
 
-def _verified_vector_store(store_path: str):
+def _vector_store_key(collection_name: str) -> tuple[str, str]:
+    """Process-wide identity of one collection's store: backend + collection."""
+    return vector_backend_name(), collection_name
+
+
+def _persist_vector_store(vector_store: Any, collection_name: str) -> None:
+    """Save the store to disk -- faiss only; server backends are durable already."""
+    if vector_backend_name() != "faiss":
+        return
+    store_path = semantica_store_dir(collection_name)
+    Path(store_path).mkdir(parents=True, exist_ok=True)
+    vector_store.save(store_path)
+
+
+def _verified_vector_store(collection_name: str):
     """Vector store whose embedder is proven to emit real model vectors.
 
     Both embedding legs go through this:
@@ -421,10 +443,11 @@ def _verified_vector_store(store_path: str):
     undeletable.
     """
     with _semantica_lock:
-        vector_store = _get_vector_store(store_path)
-        if store_path not in _semantica_verified_stores:
+        vector_store = _get_vector_store(collection_name)
+        cache_key = _vector_store_key(collection_name)
+        if cache_key not in _semantica_verified_stores:
             verify_embedder(vector_store.embedder, vector_store.dimension)
-            _semantica_verified_stores.add(store_path)
+            _semantica_verified_stores.add(cache_key)
         return vector_store
 
 
@@ -808,12 +831,10 @@ class SemanticaVectorStoreFacade:
         graph_total: int | None = None
         try:
             with _semantica_lock:
-                store_dir = semantica_store_dir(self._collection_name)
-                store = _get_vector_store(store_dir)
+                store = _get_vector_store(self._collection_name)
                 file_ids = _file_ids_for_vector_ids(store, list(ids))
                 store.delete_vectors(list(ids))
-                Path(store_dir).mkdir(parents=True, exist_ok=True)
-                store.save(store_dir)
+                _persist_vector_store(store, self._collection_name)
             logger.info(
                 "Semantica vector leg cleaned of %d vectors (UI delete)", len(ids)
             )
@@ -853,7 +874,6 @@ class SemanticaIndexPipeline(IndexPipeline):
 
     collection_name: str = "default"
     semantica_url: str = ""
-    semantica_store_path: str = ""
 
     def _chunk_node_id(self, file_id: str, chunk_id: str) -> str:
         """Unique graph node business key (biz_id) for one chunk."""
@@ -924,12 +944,11 @@ class SemanticaIndexPipeline(IndexPipeline):
         ]
 
         with _semantica_lock:
-            vector_store = _verified_vector_store(self.semantica_store_path)
+            vector_store = _verified_vector_store(self.collection_name)
             vector_ids = vector_store.add_documents(
                 texts, metadata=metadata, parallel=False
             )
-            Path(self.semantica_store_path).mkdir(parents=True, exist_ok=True)
-            vector_store.save(self.semantica_store_path)
+            _persist_vector_store(vector_store, self.collection_name)
 
         print(f"[Semantica] indexed {len(vector_ids)} chunks into vector leg")
 
@@ -977,9 +996,9 @@ class SemanticaIndexPipeline(IndexPipeline):
 
         if vector_ids:
             with _semantica_lock:
-                vector_store = _get_vector_store(self.semantica_store_path)
+                vector_store = _get_vector_store(self.collection_name)
                 vector_store.delete_vectors(vector_ids)
-                vector_store.save(self.semantica_store_path)
+                _persist_vector_store(vector_store, self.collection_name)
             print(f"[Semantica] deleted {len(vector_ids)} vectors for file {file_id}")
 
         deleted_nodes: int | None = None
@@ -1095,7 +1114,6 @@ class SemanticaIndexingPipeline(IndexDocumentPipeline):
         )
         pipeline.collection_name = self.collection_name
         pipeline.semantica_url = get_semantica_url()
-        pipeline.semantica_store_path = semantica_store_dir(self.collection_name)
         return pipeline
 
 
@@ -1152,7 +1170,7 @@ class SemanticaRetrievalPipeline(BaseFileIndexRetriever):
             SEARCH_CANDIDATE_MAX,
         )
         with _semantica_lock:
-            vector_store = _verified_vector_store(self._semantica_store_path())
+            vector_store = _verified_vector_store(self.collection_name)
             results = vector_store.search(text, limit=limit)
 
         docs: list[RetrievedDocument] = []
@@ -1210,9 +1228,6 @@ class SemanticaRetrievalPipeline(BaseFileIndexRetriever):
         return rerank_documents(
             query, documents, len(documents), self.rerank_max_length
         )
-
-    def _semantica_store_path(self) -> str:
-        return semantica_store_dir(self.collection_name)
 
     @classmethod
     def get_user_settings(cls) -> dict:
