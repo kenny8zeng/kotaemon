@@ -362,9 +362,7 @@ def kb_state(
 
     if vectors is None:
         collection = semantica_collection_name(row.kb_id)
-        return _State(
-            "degraded", f"vector leg not found for collection {collection}"
-        )
+        return _State("degraded", f"vector leg not found for collection {collection}")
 
     expected = settings.embedding_dimension
     if expected and vectors.point_count > 0 and vectors.dimension != expected:
@@ -675,9 +673,7 @@ def _description(row: IndexRow) -> Optional[str]:
     return None
 
 
-def _access_notes(
-    vectors: VectorLegFacts | None, graph_enabled: bool
-) -> str | None:
+def _access_notes(vectors: VectorLegFacts | None, graph_enabled: bool) -> str | None:
     if vectors is None:
         return "未找到部署配置的后端上的向量腿，向量检索不可用。"
     if vectors.backend == "faiss":

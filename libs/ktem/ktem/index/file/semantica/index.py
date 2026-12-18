@@ -107,9 +107,7 @@ class SemanticaFileIndex(FileIndex):
         # Wrap the kotaemon vectorstore so the UI delete path
         # (FileIndexPage.delete_event -> self._index._vs.delete(vs_ids)) also
         # cleans the Semantica vector leg; see SemanticaVectorStoreFacade.
-        self._vs = SemanticaVectorStoreFacade(
-            self._vs, collection_name_for(self.id)
-        )
+        self._vs = SemanticaVectorStoreFacade(self._vs, collection_name_for(self.id))
 
     def _ledger_vector_ids(self) -> list[str]:
         """Vector ids this index recorded in its relation ledger.
@@ -118,10 +116,9 @@ class SemanticaFileIndex(FileIndex):
         vector backends outlive the index, so these ids are the only record of
         what has to be removed from the collection.
         """
+        from ktem.db.models import engine
         from sqlalchemy import select
         from sqlalchemy.orm import Session
-
-        from ktem.db.models import engine
 
         index_table = getattr(self, "_resources", {}).get("Index")
         if index_table is None:

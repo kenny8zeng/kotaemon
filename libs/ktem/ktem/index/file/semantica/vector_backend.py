@@ -145,9 +145,7 @@ def _attach_existing_collection(vector_store: Any, collection_name: str) -> None
         get_collection(collection_name)
 
 
-def build_vector_store(
-    *, collection_name: str, dimension: int, embedder: Any
-) -> Any:
+def build_vector_store(*, collection_name: str, dimension: int, embedder: Any) -> Any:
     """Construct the deployment's semantica VectorStore for one collection.
 
     The one place that turns ``GROVE_VECTOR_BACKEND`` into a store, shared by

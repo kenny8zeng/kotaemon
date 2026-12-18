@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from ktem.index.file.semantica import vectorstore
+from ktem.index.file.semantica.vectorstore import SemanticaVectorStore
 from llama_index.core.vector_stores.types import (
     FilterCondition,
     FilterOperator,
@@ -19,9 +21,6 @@ from llama_index.core.vector_stores.types import (
     MetadataFilters,
     VectorStoreQueryMode,
 )
-
-from ktem.index.file.semantica import vectorstore
-from ktem.index.file.semantica.vectorstore import SemanticaVectorStore
 
 
 class _FakeSemanticaStore:
@@ -218,7 +217,9 @@ def test_add_accepts_document_with_embedding_and_cleans_metadata(monkeypatch):
     assert len(ids) == 1 and ids[0]
     call = store.store_vectors_calls[0]
     assert call["metadata"] == [{"file_id": "f9", "tags": '["a", "b"]'}]
-    assert mirrored == [([ids[0]], [{"file_id": "f9", "tags": ["a", "b"]}], ["chunk text"])]
+    assert mirrored == [
+        ([ids[0]], [{"file_id": "f9", "tags": ["a", "b"]}], ["chunk text"])
+    ]
 
 
 def test_add_without_items_does_not_build(monkeypatch):
@@ -251,9 +252,7 @@ def test_query_post_filters_file_scope_after_over_recall(monkeypatch):
         top_k=2,
         filters=MetadataFilters(
             filters=[
-                MetadataFilter(
-                    key="file_id", value=["f2"], operator=FilterOperator.IN
-                )
+                MetadataFilter(key="file_id", value=["f2"], operator=FilterOperator.IN)
             ]
         ),
     )
@@ -293,9 +292,7 @@ def test_query_post_filters_ids_and_doc_ids_by_chunk_id(monkeypatch):
         _hit("c2", "f1", 0.8, chunk_id="chunk-2"),
         _hit("c3", "f1", 0.7),
     ]
-    store = _FakeSemanticaStore(
-        hits=hits, vectors={"c2": [1.0], "c3": [2.0]}
-    )
+    store = _FakeSemanticaStore(hits=hits, vectors={"c2": [1.0], "c3": [2.0]})
     _install(monkeypatch, store)
     vs = SemanticaVectorStore("index_1")
 
@@ -369,7 +366,9 @@ def test_delete_resolves_file_ids_before_deleting_and_cleans_graph(monkeypatch):
         graph_calls.append((collection_name, list(file_ids)))
         return {"f1": 2}
 
-    monkeypatch.setattr(vectorstore, "_delete_graph_nodes_for_files", _fake_delete_graph)
+    monkeypatch.setattr(
+        vectorstore, "_delete_graph_nodes_for_files", _fake_delete_graph
+    )
 
     vs.delete(["c1", "c2"])
 
@@ -418,7 +417,9 @@ def test_count_falls_back_to_enumerating_stored_ids(monkeypatch):
 
 
 def test_count_reports_zero_for_a_collection_that_cannot_be_enumerated(monkeypatch):
-    store = _FakeSemanticaStore(iterate_error=RuntimeError("Collection not initialized"))
+    store = _FakeSemanticaStore(
+        iterate_error=RuntimeError("Collection not initialized")
+    )
     _install(monkeypatch, store)
     vs = SemanticaVectorStore("index_1")
 
@@ -446,7 +447,9 @@ def test_drop_deletes_every_enumerated_vector_and_clears_graph(monkeypatch):
 
 
 def test_drop_with_nothing_enumerated_still_clears_graph(monkeypatch):
-    store = _FakeSemanticaStore(iterate_error=RuntimeError("Collection not initialized"))
+    store = _FakeSemanticaStore(
+        iterate_error=RuntimeError("Collection not initialized")
+    )
     _install(monkeypatch, store)
     vs = SemanticaVectorStore("index_1")
     graph_calls: list[str] = []

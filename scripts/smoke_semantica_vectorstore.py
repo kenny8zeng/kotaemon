@@ -378,9 +378,7 @@ def main() -> int:
     assert len(embs) == len(scores) == len(hit_ids) == probe_k, "triple not aligned"
     assert all(len(e) == len(query_vec) for e in embs), "embedding dim mismatch"
     assert all(s > 0 for s in scores), "similarity scores should be > 0"
-    print(
-        f"[6] query triple aligned: {probe_k} hits, scores>0, ids={len(hit_ids)}"
-    )
+    print(f"[6] query triple aligned: {probe_k} hits, scores>0, ids={len(hit_ids)}")
 
     def file_ids_of(point_ids: list[str]) -> set:
         # The Index table ledger maps chunk ids back to their owning file_id.

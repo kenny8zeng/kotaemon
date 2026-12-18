@@ -1752,9 +1752,7 @@ def _fake_pipelines_store(monkeypatch):
     monkeypatch.setattr(vsv, "VectorStore", _FakeStore)
     monkeypatch.setattr(pipelines, "_semantica_stores", {})
     monkeypatch.setattr(pipelines, "_semantica_verified_stores", set())
-    monkeypatch.setattr(
-        pipelines, "_build_embedder", lambda: (_FixedEmbedder(8), 8)
-    )
+    monkeypatch.setattr(pipelines, "_build_embedder", lambda: (_FixedEmbedder(8), 8))
     return pipelines, created
 
 

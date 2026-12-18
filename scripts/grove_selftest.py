@@ -567,7 +567,8 @@ def check_vector_leg(
     checks.check(
         f"{label}: access grants `vector` only with a measured vector leg",
         ("vector" not in granted) or (vectors is not None),
-        f"granted_legs={granted} vectors={'present' if vectors is not None else 'null'}",
+        f"granted_legs={granted} "
+        f"vectors={'present' if vectors is not None else 'null'}",
     )
 
     # (c) measured consistency: the descriptor agrees with the real backend.

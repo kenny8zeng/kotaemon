@@ -230,9 +230,7 @@ class SemanticaVectorStore(BaseVectorStore):
         while True:
             raw = list(store.search_vectors(query_vector=query_vector, k=limit) or [])
             matched = [
-                hit
-                for hit in raw
-                if _hit_in_scope(hit, scope_ids, scope_filter)
+                hit for hit in raw if _hit_in_scope(hit, scope_ids, scope_filter)
             ]
             # Fewer hits than asked for means the backend had nothing left to
             # recall, so another (larger) search cannot add matches either.
