@@ -41,12 +41,16 @@ jobs:
 
       - name: Get Head Commit Message
         id: get-head-commit-message
-        run: echo "message=$(git show -s --format=%s)" | tee -a ${{ matrix.GITHUB_OUTPUT }}
+        run: |
+          message=$(git show -s --format=%s)
+          echo "message=${message}" | tee -a ${{ matrix.GITHUB_OUTPUT }}
 
       - name: Check ignore caching
         id: check-ignore-cache
+        env:
+          HEAD_MESSAGE: ${{ steps.get-head-commit-message.outputs.message }}
         run: |
-          ignore_cache=${{ contains(steps.get-head-commit-message.outputs.message, '[ignore cache]') }}
+          ignore_cache=${{ contains(env.HEAD_MESSAGE, '[ignore cache]') }}
           echo "check=$ignore_cache" | tee -a ${{ matrix.GITHUB_OUTPUT }}
 
       - name: Set up Python ${{ matrix.python-version }} on ${{ runner.os }}
@@ -67,11 +71,13 @@ jobs:
         run: |
           pip install "setuptools-git-versioning>=2.0,<3"
           package_version=$(setuptools-git-versioning)
-          cache_key="${{ runner.os }}-py${{ matrix.python-version }}-v${package_version}"
+          os_name="${{ runner.os }}"
+          python_version="${{ matrix.python-version }}"
+          cache_key="${os_name}-py${python_version}-v${package_version}"
           echo "key=$cache_key" | tee -a ${{ matrix.GITHUB_OUTPUT }}
 
-      - name: Try to restore dependencies from ${{ steps.get-cache-key.outputs.key }}
-        id: restore-dependencies
+      - name: Restore dependencies (${{ steps.get-cache-key.outputs.key }})
+        id: restore-deps
         if: steps.check-ignore-cache.outputs.check != 'true'
         uses: actions/cache/restore@v3
         with:
@@ -82,24 +88,31 @@ jobs:
 
       - name: Check cache hit
         id: check-cache-hit
+        env:
+          PRIMARY_KEY: ${{ steps.restore-deps.outputs.cache-primary-key }}
+          MATCHED_KEY: ${{ steps.restore-deps.outputs.cache-matched-key }}
         run: |
-          echo "cache-hit=${{ steps.restore-dependencies.outputs.cache-hit }}"
-          echo "cache-matched-key=${{ steps.restore-dependencies.outputs.cache-matched-key }}"
-          cache_hit=${{ steps.restore-dependencies.outputs.cache-primary-key == steps.restore-dependencies.outputs.cache-matched-key }}
+          echo "cache-hit=${{ steps.restore-deps.outputs.cache-hit }}"
+          echo "cache-matched-key=$MATCHED_KEY"
+          if [[ "$PRIMARY_KEY" == "$MATCHED_KEY" ]]; then
+            cache_hit=true
+          else
+            cache_hit=false
+          fi
           echo "check=$cache_hit" | tee -a ${{ matrix.GITHUB_OUTPUT }}
 
       - name: Install additional dependencies (if any)
         run: |
           uv sync --frozen --no-cache
 
-      - name: New dependencies cache for key ${{ steps.restore-dependencies.outputs.cache-primary-key }}
+      - name: Save dependency cache
         if: |
           steps.check-ignore-cache.outputs.check != 'true' &&
           steps.check-cache-hit.outputs.check != 'true'
         uses: actions/cache/save@v3
         with:
           path: ${{ env.pythonLocation }}
-          key: ${{ steps.restore-dependencies.outputs.cache-primary-key }}
+          key: ${{ steps.restore-deps.outputs.cache-primary-key }}
 
       - name: Install OS-based packages
         run: |
@@ -112,3 +125,8 @@ jobs:
           uv pip show pytest
           cd libs/kotaemon
           pytest
+
+      - name: Test Grove vector-backend regression guard
+        run: |
+          source .venv/bin/activate
+          pytest libs/ktem/ktem_tests/test_vector_backend_guard.py -q

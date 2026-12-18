@@ -24,9 +24,12 @@ Exit code is 0 only when every check passed. ``--keep`` leaves the temporary
 knowledge base behind, and ``--status-file`` writes a machine-readable summary
 (used by the release checks, which run this under ``nohup``).
 
-This script indexes real documents, so it needs the embedding model and (for the
-graph assertions) a reachable FalkorDB. Qdrant is optional: the Semantica vector
-leg is a local faiss store, and the descriptor reports it as such.
+This script indexes real documents, so it needs the embedding model, a reachable
+FalkorDB, and a reachable vector backend selected by ``GROVE_VECTOR_BACKEND``
+(``qdrant`` uses ``KH_SEMANTICA_QDRANT_URL``; ``faiss`` uses the local store
+directory). The descriptor's vector leg is checked against that configured
+backend and its measured collection / store directory, so a descriptor that
+reports another backend, a fictitious leg or a wrong dimension fails.
 """
 
 from __future__ import annotations
@@ -191,15 +194,18 @@ def ephemeral_token() -> str:
 def session_env(token: str, port: int) -> dict[str, str]:
     """Deployment settings for this run, applied to the current process.
 
-    Everything the service reads is set here so the run is self-contained: the
-    only inherited values are the storage endpoints, which describe where this
-    machine's Qdrant/FalkorDB are.
+    Everything the service reads is set here so the run is self-contained. The
+    storage endpoints, the deployment vector backend (``GROVE_VECTOR_BACKEND``)
+    and the embedding/rerank configuration are inherited from the environment,
+    because they describe which test instance and embedding model this machine
+    runs against; everything else is generated per run.
     """
     env = {
         "GROVE_API_KEY": token,
         "GROVE_KB_IDS": f"{KB_ID},{EMPTY_KB_ID}",
         "GROVE_API_HOST": "127.0.0.1",
         "GROVE_API_PORT": str(port),
+        "GROVE_VECTOR_BACKEND": os.environ.get("GROVE_VECTOR_BACKEND") or "qdrant",
         "KH_SEMANTICA_QDRANT_URL": os.environ.get(
             "KH_SEMANTICA_QDRANT_URL", "http://127.0.0.1:6333"
         ),
@@ -261,12 +267,8 @@ def build_knowledge_base(index_id: int, name: str, ontology: Optional[dict] = No
     from importlib import import_module
 
     SemanticaFileIndex = import_module("ktem.index.file.semantica").SemanticaFileIndex
-    semantica_store_dir = import_module(
-        "ktem.index.file.semantica.pipelines"
-    ).semantica_store_dir
 
-    wipe_index_tables(index_id)
-    shutil.rmtree(semantica_store_dir(f"kh_index_{index_id}"), ignore_errors=True)
+    cleanup(index_id)
 
     config: dict[str, Any] = {
         "supported_file_types": ".md, .txt",
@@ -355,20 +357,37 @@ def set_config(index_id: int, extra: dict[str, Any]) -> None:
 
 
 def cleanup(index_id: int) -> None:
-    """Remove everything this run created: rows, store, graph nodes."""
+    """Remove everything this run created: rows, vectors, store, graph nodes."""
     from importlib import import_module
 
     pipelines = import_module("ktem.index.file.semantica.pipelines")
     semantica_store_dir = pipelines.semantica_store_dir
     _delete_collection_graph = pipelines._delete_collection_graph
     _evict_graph_store = pipelines._evict_graph_store
+    collection = f"kh_index_{index_id}"
 
-    shutil.rmtree(semantica_store_dir(f"kh_index_{index_id}"), ignore_errors=True)
+    shutil.rmtree(semantica_store_dir(collection), ignore_errors=True)
     try:
-        _delete_collection_graph(f"kh_index_{index_id}")
+        backend = import_module(
+            "ktem.index.file.semantica.vector_backend"
+        ).vector_backend_name()
+    except Exception as exc:  # noqa: BLE001 - cleanup must not mask the result
+        print(f"[info] vector backend undecidable for {index_id}: {exc}", flush=True)
+        backend = ""
+    if backend and backend != "faiss":
+        # Server backends outlive the index; drop the vectors through the
+        # adapter so a repeat run starts from an empty collection, not from
+        # the previous run's points.
+        try:
+            vectorstore = import_module("ktem.index.file.semantica.vectorstore")
+            vectorstore.SemanticaVectorStore(collection_name=collection).drop()
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask the result
+            print(f"[info] vector cleanup skipped for {index_id}: {exc}", flush=True)
+    try:
+        _delete_collection_graph(collection)
     except Exception as exc:  # noqa: BLE001 - cleanup must not mask the result
         print(f"[info] graph cleanup skipped for {index_id}: {exc}", flush=True)
-    _evict_graph_store(f"kh_index_{index_id}")
+    _evict_graph_store(collection)
     wipe_index_tables(index_id)
 
 
@@ -466,6 +485,151 @@ def check_error(
     check_schema(checks, label, "ErrorEnvelope", body)
 
 
+def _qdrant_collection(settings, collection: str) -> tuple[Optional[dict], str]:
+    """GET ``{qdrant_url}/collections/{collection}``; returns ``(result, error)``.
+
+    ``result`` is Qdrant's ``result`` object, or ``None`` when the collection
+    does not exist (HTTP 404). ``error`` is non-empty when the probe itself
+    failed, so "unreachable" is never mistaken for "collection absent".
+    """
+    base = (settings.qdrant_url or "").rstrip("/")
+    request = urllib.request.Request(f"{base}/collections/{collection}", method="GET")
+    if settings.qdrant_api_key:
+        request.add_header("api-key", settings.qdrant_api_key)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None, ""
+        return None, f"HTTP {error.code}"
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        return None, str(error)
+    result = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(result, dict):
+        return None, f"unusable collection response: {payload!r}"[:200]
+    return result, ""
+
+
+def _faiss_store_path(collection: str) -> Path:
+    """The per-index faiss store directory, resolved as the index resolves it."""
+    from importlib import import_module
+
+    pipelines = import_module("ktem.index.file.semantica.pipelines")
+    return Path(pipelines.semantica_store_dir(collection))
+
+
+def check_vector_leg(
+    checks: Checker,
+    settings,
+    label: str,
+    kb_id: int,
+    descriptor: Any,
+) -> None:
+    """Assert a descriptor's vector leg is configured and measured (§4).
+
+    Every expectation comes from the deployment configuration (``settings``),
+    never from a literal backend: the reported backend is the configured one,
+    a ``vector`` grant follows a measured leg, the collection / store directory
+    exists with the reported point count, and the dimension matches the
+    configured ``GROVE_EMBEDDING_DIMENSION`` when one is configured.
+    """
+    body: dict[str, Any] = descriptor if isinstance(descriptor, dict) else {}
+    vectors = body.get("vectors")
+    raw_access = body.get("access")
+    access: dict[str, Any] = raw_access if isinstance(raw_access, dict) else {}
+    granted = list(access.get("granted_legs") or [])
+    backend = settings.vector_backend
+    collection = f"kh_index_{kb_id}"
+    # The faiss store directory carries the embedding-provider/model suffix
+    # (``kh_index_N--api-<model>``) and the descriptor reports that directory
+    # name as the collection; qdrant uses the bare collection name.
+    faiss_dir: Optional[Path] = None
+    expected_collection = collection
+    if backend == "faiss":
+        faiss_dir = _faiss_store_path(collection)
+        expected_collection = faiss_dir.name
+
+    # (a) a reported leg is the deployment's backend, on this kb's collection.
+    if vectors is not None:
+        checks.equal(
+            f"{label}: vectors.backend is the configured backend",
+            vectors.get("backend"),
+            backend,
+        )
+        checks.equal(
+            f"{label}: vectors.collection is this kb's collection",
+            vectors.get("collection"),
+            expected_collection,
+        )
+
+    # (b) `vector` access follows measured legs: null vectors never grant it.
+    checks.check(
+        f"{label}: access grants `vector` only with a measured vector leg",
+        ("vector" not in granted) or (vectors is not None),
+        f"granted_legs={granted} vectors={'present' if vectors is not None else 'null'}",
+    )
+
+    # (c) measured consistency: the descriptor agrees with the real backend.
+    if backend == "qdrant":
+        measured, error = _qdrant_collection(settings, collection)
+        checks.check(f"{label}: qdrant collection probe succeeded", not error, error)
+        checks.check(
+            f"{label}: vectors present iff the qdrant collection exists",
+            (vectors is not None) == (measured is not None),
+            f"vectors={'present' if vectors is not None else 'null'} "
+            f"collection_found={measured is not None}",
+        )
+        if vectors is not None and measured is not None:
+            checks.equal(
+                f"{label}: vectors.point_count matches Qdrant",
+                vectors.get("point_count"),
+                int(measured.get("points_count") or 0),
+            )
+            raw_config = measured.get("config")
+            config: dict[str, Any] = raw_config if isinstance(raw_config, dict) else {}
+            raw_params = config.get("params")
+            params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+            raw_vectors = params.get("vectors")
+            vector_config: dict[str, Any] = (
+                raw_vectors if isinstance(raw_vectors, dict) else {}
+            )
+            checks.equal(
+                f"{label}: vectors.dimension matches the Qdrant collection",
+                vectors.get("dimension"),
+                vector_config.get("size"),
+            )
+    elif backend == "faiss":
+        store_dir = faiss_dir or _faiss_store_path(collection)
+        exists = store_dir.is_dir() and (store_dir / "store_data.json").is_file()
+        checks.check(
+            f"{label}: faiss store directory exists on disk",
+            (vectors is None) or exists,
+            f"{store_dir} exists={store_dir.is_dir()}",
+        )
+        checks.check(
+            f"{label}: vectors present iff the faiss store directory exists",
+            (vectors is not None) == exists,
+            f"vectors={'present' if vectors is not None else 'null'} "
+            f"store_exists={exists}",
+        )
+    else:
+        checks.check(
+            f"{label}: unsupported backend has no fabricated vector leg",
+            vectors is None and "vector" not in granted,
+            f"backend={backend} vectors={'present' if vectors is not None else 'null'}",
+        )
+
+    # (e) the dimension is the configured embedding model's, never a default.
+    configured_dimension = settings.embedding_dimension
+    if configured_dimension is not None and vectors is not None:
+        checks.equal(
+            f"{label}: vectors.dimension matches the configured embedding dimension",
+            vectors.get("dimension"),
+            configured_dimension,
+        )
+
+
 def run_checks(checks: Checker, client: ApiClient, settings) -> None:
     serializer = _api_module("ontology")
 
@@ -545,6 +709,7 @@ def run_checks(checks: Checker, client: ApiClient, settings) -> None:
         (descriptor.get("vectors") or {}).get("point_count", 0) > 0,
         f"point_count={(descriptor.get('vectors') or {}).get('point_count')}",
     )
+    check_vector_leg(checks, settings, f"GET /kbs/{KB_ID}", KB_ID, descriptor)
     checks.check(
         "GET /kbs/{kb_id}: ontology is enabled with 3 classes",
         (descriptor.get("ontology") or {}).get("class_count") == 3,
@@ -872,6 +1037,13 @@ def run_checks(checks: Checker, client: ApiClient, settings) -> None:
 
     # --- 9. the version counter --------------------------------------
     status, _headers, before = client.json_request("GET", f"/kbs/{EMPTY_KB_ID}")
+    check_vector_leg(checks, settings, f"GET /kbs/{EMPTY_KB_ID}", EMPTY_KB_ID, before)
+    empty_vectors = (before or {}).get("vectors") if isinstance(before, dict) else None
+    checks.check(
+        f"GET /kbs/{EMPTY_KB_ID}: empty kb reports no fabricated vector leg",
+        empty_vectors is None or empty_vectors.get("point_count") == 0,
+        f"vectors={empty_vectors!r}",
+    )
     status, _headers, again = client.json_request("GET", f"/kbs/{EMPTY_KB_ID}")
     checks.equal(
         "version is stable across reads",

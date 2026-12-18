@@ -803,6 +803,56 @@ def test_health_is_503_when_a_required_dependency_is_down(client, service):
     assert response.json()["status"] == "error"
 
 
+def _stub_health_side_legs(monkeypatch, qdrant_probe) -> None:
+    """Keep the real ``health()`` local: no database, graph, reranker or qdrant."""
+    from ktem.api import service as service_module
+
+    monkeypatch.setattr(service_module, "list_index_rows", list)
+    monkeypatch.setattr(service_module, "_probe_falkordb", lambda settings: "ok")
+    monkeypatch.setattr(service_module, "_probe_reranker", lambda settings: "ok")
+    monkeypatch.setattr(service_module, "_probe_qdrant", qdrant_probe)
+
+
+def test_health_disables_qdrant_when_the_backend_is_not_qdrant(monkeypatch):
+    """A leftover KH_SEMANTICA_QDRANT_URL must not make a faiss deployment say ok."""
+    probed: list[Any] = []
+    _stub_health_side_legs(monkeypatch, lambda settings: probed.append(settings))
+    settings = GroveApiSettings(
+        api_key=API_KEY,
+        vector_backend="faiss",
+        qdrant_url="http://qdrant.test:6333",
+        qdrant_api_key="placeholder-key",
+        graph_host="falkordb.test",
+    )
+
+    body, status = KnowledgeBaseService(settings).health()
+
+    assert body["checks"]["qdrant"] == "disabled"
+    assert probed == []
+    assert status == 200
+    assert validate_payload("HealthStatus", body) == []
+
+
+def test_health_probes_qdrant_when_the_backend_is_qdrant(monkeypatch):
+    probed: list[str | None] = []
+    _stub_health_side_legs(
+        monkeypatch, lambda settings: probed.append(settings.qdrant_url) or "ok"
+    )
+    settings = GroveApiSettings(
+        api_key=API_KEY,
+        vector_backend="qdrant",
+        qdrant_url="http://qdrant.test:6333",
+        graph_host="falkordb.test",
+    )
+
+    body, status = KnowledgeBaseService(settings).health()
+
+    assert body["checks"]["qdrant"] == "ok"
+    assert probed == ["http://qdrant.test:6333"]
+    assert status == 200
+    assert validate_payload("HealthStatus", body) == []
+
+
 # ---------------------------------------------------------------------------
 # ontology serialisation
 # ---------------------------------------------------------------------------

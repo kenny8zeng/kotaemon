@@ -368,8 +368,11 @@ class KnowledgeBaseService:
                 required_down.append(name)
 
         # Qdrant: the HTTP health endpoint, not a collection probe -- health is
-        # about the deployment, not about one knowledge base.
-        if not self.settings.qdrant_url:
+        # about the deployment, not about one knowledge base. Only a qdrant
+        # deployment uses this leg: another backend reports it disabled even
+        # when a leftover KH_SEMANTICA_QDRANT_URL is still configured, never a
+        # misleading `ok` (docs/VECTOR_BACKEND.md §1/§2).
+        if self.settings.vector_backend != "qdrant" or not self.settings.qdrant_url:
             record("qdrant", "disabled")
         else:
             record("qdrant", _probe_qdrant(self.settings))
