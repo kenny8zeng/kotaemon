@@ -11,13 +11,14 @@ could observe:
     - a different type, nullability, enum or numeric bound;
     - ``additionalProperties`` disagreeing.
 
-The specification is not part of this repository (it lives with the design docs),
-so the path is a parameter. Without it the script still runs its internal checks
-and reports that the comparison was skipped, rather than claiming a pass.
+The repository's ``grove-openapi.yaml`` is the single source of truth for the
+contract and is used by default; ``--spec`` overrides it with another copy.
+When the file is missing the script still runs its internal checks and reports
+that the comparison was skipped, rather than claiming a pass.
 
 Usage:
-    .venv/bin/python scripts/check_grove_api_schema.py \\
-        --spec /root/workspace/业务说明/品牌-HayekAI/基础研发/Grove/接口规范/grove-openapi.yaml
+    .venv/bin/python scripts/check_grove_api_schema.py
+    .venv/bin/python scripts/check_grove_api_schema.py --spec path/to/grove-openapi.yaml
 """
 
 from __future__ import annotations
@@ -331,9 +332,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     spec_path: Optional[Path] = args.spec
     if spec_path is None:
-        candidate = Path(
-            "/root/workspace/业务说明/品牌-HayekAI/基础研发/Grove/接口规范/" "grove-openapi.yaml"
-        )
+        candidate = REPO_ROOT / "grove-openapi.yaml"
         spec_path = candidate if candidate.is_file() else None
 
     if spec_path is None or not spec_path.is_file():
