@@ -46,7 +46,7 @@ set -a; . ./grove.env; set +a
 .venv/bin/python -m ktem.api          # 默认 127.0.0.1:8081
 ```
 
-自测通过（`SELFTEST PASSED: 139/139`）说明这套部署是可用的。
+自测通过（`SELFTEST PASSED: 151/151`）说明这套部署是可用的。
 
 ## 架构
 
@@ -68,14 +68,15 @@ set -a; . ./grove.env; set +a
       引文：top-k chunk 携带 file_name / file_id / page_label 元数据
 ```
 
-两条并行索引路线：
+两条并行索引路线（**向量后端是部署级单选**，由部署的 `GROVE_VECTOR_BACKEND` 决定，两条路线共用）：
 
 1. **Semantica Collection 索引类型**（主路线，`ktem.index.file.semantica.SemanticaFileIndex`）：
-   独立索引类型，向量腿写 per-index faiss，图腿直写 FalkorDB `GroveChunk` 节点，
+   独立索引类型，向量腿走部署级 `GROVE_VECTOR_BACKEND`（本版本 wired：`faiss` / `qdrant`；
+   当前公测部署就是 `qdrant`），图腿直写 FalkorDB `GroveChunk` 节点，
    检索走进程内 `SemanticaRetrievalPipeline`（向量召回 → 本地重排 → 引文）。
 2. **标准索引换芯 `SemanticaVectorStore`**（辅路线）：
    标准 File Collection 通过 `KH_VECTORSTORE.__type__` 原地换芯，
-   向量落 Qdrant、同事务镜像 GroveChunk 到 FalkorDB，其余官方管线全默认。
+   向量腿走同一个部署级后端，同事务镜像 GroveChunk 到 FalkorDB，其余官方管线全默认。
 
 ## 部署
 
@@ -105,13 +106,21 @@ uv pip install --python .semantica-venv/bin/python \
 #   BAAI/bge-small-zh-v1.5（512 维）与 BAAI/bge-reranker-base，见 pipelines.py 常量
 ```
 
+### 向量后端（必填）
+
+`GROVE_VECTOR_BACKEND` 是**部署级单选**：一个部署只有一个向量后端，所有 kb、所有索引类型
+（File Collection 与 Semantica Collection）共用。取值白名单 = semantica
+`VectorStore.SUPPORTED_BACKENDS`；本版本 wired = `faiss` / `qdrant`。缺失或未知值（含白名单内
+未 wired 的值）**启动失败**（`GroveApiSettings.problems()` 明确报缺哪个变量或列出可用值，
+不静默回退默认）。当前公测部署取 `qdrant`。详见 [docs/VECTOR_BACKEND.md](docs/VECTOR_BACKEND.md)。
+
 ### 外部服务清单
 
-| 服务          | 用途                            | 必需                             | 默认             |
-| ------------- | ------------------------------- | -------------------------------- | ---------------- |
-| FalkorDB      | 图谱腿（`GroveChunk` 节点）     | 是（缺失时图腿跳过，检索仍可用） | `127.0.0.1:6379` |
-| Qdrant        | 换芯路线与 API 描述对象的向量腿 | 否（主路线用 per-index faiss）   | `127.0.0.1:6333` |
-| 嵌入/重排模型 | 向量与重排                      | 本地模型，或 OpenAI 兼容 API     | 本地             |
+| 服务          | 用途                                   | 必需                               | 默认             |
+| ------------- | -------------------------------------- | ---------------------------------- | ---------------- |
+| FalkorDB      | 图谱腿（`GroveChunk` 节点）            | 是（缺失时图腿跳过，检索仍可用）   | `127.0.0.1:6379` |
+| Qdrant        | `GROVE_VECTOR_BACKEND=qdrant` 的向量腿 | 仅 `qdrant` 后端必需（`faiss` 否） | `127.0.0.1:6333` |
+| 嵌入/重排模型 | 向量与重排                             | 本地模型，或 OpenAI 兼容 API       | 本地             |
 
 ### Docker
 
@@ -222,6 +231,7 @@ token 带 `kb_ids` 作用域；作用域外的库返回 **404 而非 403**，避
 | 本体 `format` 不可用（`rdfxml`/`json-ld` 在 rdflib 缺失时） | 406，且 `ontology.formats` 不会宣称它。`json`/`turtle` 永远可用（turtle 是自写序列化器） |
 | `/chat` 未配模型                                            | 503 `upstream_unavailable`，message 点名缺哪个变量                                       |
 
+`vectors` 也可能为 `null`（该 kb 当前后端实测不到向量腿，没有坐标可报）。
 `vectors.backend=faiss` 时 `access.granted_legs` **不含** `vector`——faiss 是 Grove 进程内的
 本地文件，外部进程连不上，此时路径 B 的向量腿不成立。
 

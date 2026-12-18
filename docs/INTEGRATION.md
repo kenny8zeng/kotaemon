@@ -61,6 +61,9 @@ for hit in hits["results"]:
 
 你会用到的描述字段：`state`；`embedding.model`（B 必须照它 embed）；`vectors.{backend,endpoint,collection,dimension,distance}`；`graph.{enabled,endpoint,graph_name,node_label}`；`ontology.{formats,definition_url}`；`retrieval.{modes,default_top_k,max_top_k,max_query_length,supported_filters}`；`access.{direct_access_allowed,granted_legs}`。`collection`/`graph_name` 是**物理名，不能由 `kb_id` 推导**，照抄。
 
+`vectors` 可为 `null`：该 kb 在当前后端实测不到向量腿时没有坐标可报，此时路径 B 不可用，走路径 A。
+`vectors.backend` 是该部署配置的后端（由 `GROVE_VECTOR_BACKEND` 决定，可能是 `faiss` 或 `qdrant`，不是全局固定 qdrant）。
+
 ## 3. 必须理解的三个概念
 
 **`state`** —— 用坐标之前先看它。
@@ -120,11 +123,12 @@ def grove_request(method, path, *, base, token, attempts=4, timeout=60, headers=
 
 ## 5. 路径 B 的正确用法
 
-前提：`state == "ready"`、`access.direct_access_allowed` 为真、目标腿在 `granted_legs` 里、`vectors.backend == "qdrant"`。
+前提：`state == "ready"`、`access.direct_access_allowed` 为真、目标腿在 `granted_legs` 里、`vectors` 非 `null` 且 `vectors.backend == "qdrant"`（`vectors.backend` 是该部署配置的后端，由 `GROVE_VECTOR_BACKEND` 决定，可能是 `faiss` 或 `qdrant`，不是全局固定 qdrant）。
 
 - 只用描述对象的坐标建连接：`vectors.endpoint`+`vectors.collection`；`graph.endpoint.host/port`+`graph.graph_name`。**描述对象里没有密码**，凭证线下交付，放你自己的环境变量。
 - **query 必须用 `embedding.model` 那个模型 embed**，`embedding.revision` 也要对上。模型不同 → 不同向量空间 → 分数是噪声。`embedding.provider=local` 时模型在 Grove 进程里，你拿不到，只能走 A。
 - **先校验维度**：`len(embed(query)) == vectors.dimension`，不等就是模型或配置用错，立刻停。分数方向跟 `vectors.distance` 走（`cosine` 越大越相似），不保证 0~1，不可跨库比较。
+- `vectors` 为 `null` 时路径 B 不可用（该 kb 当前后端实测不到向量腿），走 A。
 - `vectors.backend == "faiss"` 时路径 B 不可用：那是 Grove 进程内的本地文件，没有网络坐标。
 
 ```python
@@ -133,7 +137,8 @@ from qdrant_client import QdrantClient
 from falkordb import FalkorDB
 
 vectors, graph_info = descriptor["vectors"], descriptor["graph"]
-assert vectors["backend"] == "qdrant", "faiss 是 Grove 进程内文件，路径 B 不可用"
+assert vectors is not None, "vectors 为 null：该 kb 当前后端实测不到向量腿，走路径 A"
+assert vectors["backend"] == "qdrant", "backend 是部署配置值；faiss 是进程内文件，路径 B 不可用"
 
 def embed(text):
     response = requests.post(f"{os.environ['EMBEDDING_API_BASE'].rstrip('/')}/embeddings",
