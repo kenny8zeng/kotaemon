@@ -5,6 +5,12 @@ nodes that the index still points at; running re-indexing over a half-finished
 earlier run leaves nodes whose biz_id no longer matches any live chunk. This
 clears all three legs so a rebuild starts from nothing.
 
+The vector leg follows the deployment backend (``GROVE_VECTOR_BACKEND``):
+faiss keeps a per-collection local directory to remove, while server backends
+(qdrant) are cleaned through the unified adapter by deleting the vector ids
+recorded in this index's relation ledger (``relation_type='vector'``), the same
+way ``SemanticaFileIndex.on_delete`` does.
+
     /app/.venv/bin/python /tmp/reset_kb.py --kb-id 2
 """
 
@@ -33,7 +39,39 @@ def main() -> int:
     engine = import_module("ktem.db.models").engine
     sqlalchemy = import_module("sqlalchemy")
     pipelines = import_module("ktem.index.file.semantica.pipelines")
-    store_dir = pipelines.semantica_store_dir(f"kh_index_{args.kb_id}")
+    vector_backend = import_module("ktem.index.file.semantica.vector_backend")
+    backend = vector_backend.vector_backend_name()
+    collection_name = vector_backend.collection_name_for(args.kb_id)
+    store_dir = pipelines.semantica_store_dir(collection_name)
+
+    with sqlalchemy.orm.Session(engine) as session:
+        vector_ids = [
+            row[0]
+            for row in session.execute(
+                sqlalchemy.text(
+                    f"SELECT target_id FROM index__{args.kb_id}__index "
+                    "WHERE relation_type = 'vector'"
+                )
+            ).all()
+        ]
+
+    if backend != "faiss":
+        if vector_ids:
+            try:
+                with pipelines._semantica_lock:
+                    store = pipelines._get_vector_store(collection_name)
+                    store.delete_vectors(vector_ids)
+                print(
+                    f"[reset] deleted {len(vector_ids)} vectors from "
+                    f"{collection_name!r} ({backend})"
+                )
+            except Exception as exc:  # noqa: BLE001 - cleanup must not block reset
+                print(
+                    f"[reset] vector cleanup skipped for {collection_name!r} "
+                    f"({backend}): {type(exc).__name__}: {exc}"
+                )
+        else:
+            print(f"[reset] no ledger vectors for {collection_name!r} ({backend})")
 
     with sqlalchemy.orm.Session(engine) as session:
         for table in (
@@ -45,14 +83,15 @@ def main() -> int:
         session.commit()
     print(f"[reset] cleared index tables for kb {args.kb_id}")
 
-    try:
-        shutil.rmtree(store_dir)
-        print(f"[reset] removed vector store {store_dir}")
-    except FileNotFoundError:
-        print(f"[reset] vector store already absent: {store_dir}")
+    if backend == "faiss":
+        try:
+            shutil.rmtree(store_dir)
+            print(f"[reset] removed vector store {store_dir}")
+        except FileNotFoundError:
+            print(f"[reset] vector store already absent: {store_dir}")
 
     try:
-        removed = pipelines._delete_collection_graph(f"kh_index_{args.kb_id}")
+        removed = pipelines._delete_collection_graph(collection_name)
         print(f"[reset] removed {removed} graph nodes")
     except Exception as exc:  # noqa: BLE001 - the graph leg may be unreachable
         print(f"[reset] graph cleanup skipped: {type(exc).__name__}: {exc}")
