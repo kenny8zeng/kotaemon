@@ -558,7 +558,14 @@ class KnowledgeBaseService:
             top_k=options["top_k"],
             use_reranking=options["rerank"],
         )
-        retriever.collection_name = descriptor.vectors.collection
+        vectors = descriptor.vectors
+        if vectors is None:
+            raise GroveError(
+                "kb_not_ready",
+                "knowledge base holds no vectors yet",
+                retry_after_seconds=STORAGE_RETRY_AFTER,
+            )
+        retriever.collection_name = vectors.collection
         try:
             documents = retriever.run(options["query"], doc_ids=doc_ids) or []
         except GroveError:

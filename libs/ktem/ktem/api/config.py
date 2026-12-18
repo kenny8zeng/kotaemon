@@ -24,6 +24,7 @@ __all__ = [
     "LOCAL_EMBEDDING_MODEL",
     "MIN_API_KEY_LENGTH",
     "VECTOR_BACKENDS",
+    "WIRED_BACKENDS",
     "GroveApiSettings",
     "GroveConfigError",
 ]
@@ -61,6 +62,12 @@ VECTOR_BACKENDS: tuple[str, ...] = (
     "sqlite",
     "weaviate",
 )
+
+#: Backends this version actually constructs. A whitelisted backend outside this
+#: set is refused at startup instead of serving a deployment whose vector leg
+#: can never be built. Mirrors
+#: ``ktem.index.file.semantica.vector_backend.WIRED_BACKENDS``.
+WIRED_BACKENDS: tuple[str, ...] = ("faiss", "qdrant")
 
 #: Fallback base URI for ontologies that carry no ``base_uri`` of their own.
 DEFAULT_ONTOLOGY_BASE_URI = "https://grove.example.org/ontology/"
@@ -272,6 +279,12 @@ class GroveApiSettings:
                 f"GROVE_VECTOR_BACKEND={self.vector_backend!r} is not a supported "
                 "vector backend; supported backends are: "
                 f"{', '.join(VECTOR_BACKENDS)}"
+            )
+        elif self.vector_backend not in WIRED_BACKENDS:
+            found.append(
+                f"GROVE_VECTOR_BACKEND={self.vector_backend!r} is whitelisted but "
+                "not wired in this version; wired backends are: "
+                f"{', '.join(WIRED_BACKENDS)}"
             )
         if not self.qdrant_url:
             found.append("KH_SEMANTICA_QDRANT_URL is empty")

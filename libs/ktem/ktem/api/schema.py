@@ -343,7 +343,9 @@ SCHEMAS: dict[str, ObjectSpec] = {
             "state": _S.string(enum=_KB_STATES, schema="KbState"),
             "state_reason": _S.string(nullable=True),
             "embedding": _S.ref("EmbeddingInfo"),
-            "vectors": _S.ref("VectorLeg"),
+            # ``oneOf: [VectorLeg, null]``: the field is always present, and is
+            # null when the configured backend holds no leg to measure.
+            "vectors": _S.ref("VectorLeg", nullable=True),
             "graph": _S.ref("GraphLeg"),
             "ontology": _S.ref("OntologyRef"),
             "retrieval": _S.ref("RetrievalCapabilities"),

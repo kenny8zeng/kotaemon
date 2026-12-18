@@ -30,6 +30,7 @@ from ktem.api.descriptor import (
     MAX_TOP_K,
     SUPPORTED_FILTERS,
     build_descriptor,
+    retrieval_gate,
     summarize,
 )
 from ktem.api.errors import (
@@ -1010,11 +1011,13 @@ def index_db(tmp_path, monkeypatch) -> Path:
     return path
 
 
-def _offline_settings(tmp_path: Path, **overrides: Any) -> GroveApiSettings:
+def _offline_settings(
+    tmp_path: Path, *, vector_backend: str = "qdrant", **overrides: Any
+) -> GroveApiSettings:
     """Settings whose legs are local files only, so nothing is contacted."""
     return GroveApiSettings(
         api_key=API_KEY,
-        vector_backend="qdrant",
+        vector_backend=vector_backend,
         qdrant_url="http://127.0.0.1:1",  # refused immediately; see monkeypatch
         graph_host="127.0.0.1",
         graph_port=1,
@@ -1109,7 +1112,9 @@ def test_migration_pending_when_stored_dimension_differs(
         ),
     )
     monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 10)
-    settings = _offline_settings(tmp_path, embedding_dimension=512)
+    settings = _offline_settings(
+        tmp_path, vector_backend="faiss", embedding_dimension=512
+    )
 
     descriptor = build_descriptor(settings, _row(4242))
 
@@ -1139,12 +1144,187 @@ def test_migration_is_not_judged_when_the_dimension_is_unknown(
     )
     monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 10)
     settings = _offline_settings(
-        tmp_path, embedding_provider="api", embedding_dimension=None
+        tmp_path,
+        vector_backend="faiss",
+        embedding_provider="api",
+        embedding_dimension=None,
     )
 
     descriptor = build_descriptor(settings, _row(4242))
 
     assert descriptor.body["state"] == "ready"
+
+
+def _unexpected_fact_probe(*args: Any, **kwargs: Any):
+    raise AssertionError("the non-configured vector backend must not be probed")
+
+
+def test_qdrant_backend_reports_null_vectors_when_collection_is_absent(
+    index_db: Path, tmp_path: Path, monkeypatch
+):
+    """No collection on the configured qdrant: null vectors, no vector grant."""
+    seen: list[str] = []
+
+    def _missing_collection(settings, collection):
+        seen.append(collection)
+        return None
+
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", _missing_collection
+    )
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", _unexpected_fact_probe)
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 0)
+    settings = _offline_settings(tmp_path, vector_backend="qdrant")
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert seen == ["kh_index_4242"]
+    assert descriptor.vectors is None
+    assert descriptor.body["vectors"] is None
+    assert "vector" not in descriptor.body["access"]["granted_legs"]
+    assert descriptor.body["access"]["direct_access_allowed"] is True
+    assert descriptor.body["state"] == "degraded"
+    assert descriptor.body["state_reason"] == (
+        "vector leg not found for collection kh_index_4242"
+    )
+    assert validate_payload("KbDescriptor", descriptor.body) == []
+    with pytest.raises(GroveError) as excinfo:
+        retrieval_gate(descriptor, settings)
+    assert excinfo.value.code == "kb_not_ready"
+
+
+def test_qdrant_backend_reports_measured_collection_facts(
+    index_db: Path, tmp_path: Path, monkeypatch
+):
+    from ktem.api.index_store import VectorLegFacts
+
+    seen: dict[str, Any] = {}
+
+    def _facts(settings_arg, collection):
+        seen["settings"] = settings_arg
+        seen["collection"] = collection
+        return VectorLegFacts(
+            backend="qdrant",
+            endpoint="http://qdrant.test:6333",
+            collection=collection,
+            dimension=2560,
+            distance="cosine",
+            point_count=5,
+            graph_name="kh_index_4242",
+        )
+
+    def _graph(settings_arg, graph_name):
+        seen["graph_name"] = graph_name
+        return 7
+
+    monkeypatch.setattr("ktem.api.descriptor.qdrant_collection_facts", _facts)
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", _unexpected_fact_probe)
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", _graph)
+    settings = _offline_settings(tmp_path, vector_backend="qdrant")
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert seen["settings"] is settings
+    assert seen["collection"] == "kh_index_4242"
+    assert seen["graph_name"] == "kh_index_4242"
+    assert descriptor.body["vectors"] == {
+        "backend": "qdrant",
+        "endpoint": "http://qdrant.test:6333",
+        "collection": "kh_index_4242",
+        "dimension": 2560,
+        "distance": "cosine",
+        "point_count": 5,
+    }
+    assert "vector" in descriptor.body["access"]["granted_legs"]
+    assert "graph" in descriptor.body["access"]["granted_legs"]
+    assert descriptor.body["graph"]["graph_name"] == "kh_index_4242"
+    assert descriptor.body["state"] == "ready"
+    assert validate_payload("KbDescriptor", descriptor.body) == []
+
+
+def test_faiss_backend_reports_null_vectors_when_store_dir_is_absent(
+    index_db: Path, tmp_path: Path, monkeypatch
+):
+    from theflow.settings import settings as flowsettings
+
+    monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        flowsettings, "KH_GROVE_EMBEDDING_PROVIDER", "local", raising=False
+    )
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", _unexpected_fact_probe
+    )
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 0)
+    settings = _offline_settings(tmp_path, vector_backend="faiss")
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert descriptor.vectors is None
+    assert descriptor.body["vectors"] is None
+    assert "vector" not in descriptor.body["access"]["granted_legs"]
+    assert descriptor.body["state"] == "degraded"
+    assert descriptor.body["state_reason"] == (
+        "vector leg not found for collection kh_index_4242"
+    )
+    assert validate_payload("KbDescriptor", descriptor.body) == []
+
+
+def test_faiss_backend_reports_measured_store_facts(
+    index_db: Path, tmp_path: Path, monkeypatch
+):
+    from theflow.settings import settings as flowsettings
+
+    store_dir = tmp_path / "semantica" / "kh_index_4242"
+    store_dir.mkdir(parents=True)
+    (store_dir / "store_data.json").write_text(
+        json.dumps({"dimension": 768}), encoding="utf-8"
+    )
+    (store_dir / "index.bin.meta.json").write_text(
+        json.dumps({"vector_ids": ["a", "b", "c"]}), encoding="utf-8"
+    )
+    monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        flowsettings, "KH_GROVE_EMBEDDING_PROVIDER", "local", raising=False
+    )
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", _unexpected_fact_probe
+    )
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 4)
+    settings = _offline_settings(tmp_path, vector_backend="faiss")
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert descriptor.body["vectors"] == {
+        "backend": "faiss",
+        "endpoint": None,
+        "collection": "kh_index_4242",
+        "dimension": 768,
+        "distance": "cosine",
+        "point_count": 3,
+    }
+    assert "vector" not in descriptor.body["access"]["granted_legs"]
+    assert descriptor.body["access"]["direct_access_allowed"] is True
+    assert descriptor.body["state"] == "ready"
+    assert validate_payload("KbDescriptor", descriptor.body) == []
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "weaviate"])
+def test_unwired_backend_reports_null_vectors(
+    index_db: Path, tmp_path: Path, monkeypatch, backend: str
+):
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", _unexpected_fact_probe
+    )
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", _unexpected_fact_probe)
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 0)
+    settings = _offline_settings(tmp_path, vector_backend=backend)
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert descriptor.body["vectors"] is None
+    assert "vector" not in descriptor.body["access"]["granted_legs"]
+    assert descriptor.body["state"] == "degraded"
+    assert validate_payload("KbDescriptor", descriptor.body) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1217,6 +1397,34 @@ def test_settings_accept_a_whitelisted_vector_backend():
     )
 
     assert settings.problems() == []
+
+
+def test_settings_refuse_whitelisted_backends_not_wired():
+    from ktem.api.config import VECTOR_BACKENDS, WIRED_BACKENDS
+
+    unwired = sorted(set(VECTOR_BACKENDS) - set(WIRED_BACKENDS))
+    assert "sqlite" in unwired
+    for backend in unwired:
+        settings = GroveApiSettings(
+            api_key=API_KEY,
+            qdrant_url="http://q:6333",
+            graph_host="g",
+            vector_backend=backend,
+        )
+
+        problems = [p for p in settings.problems() if "GROVE_VECTOR_BACKEND" in p]
+        assert len(problems) == 1
+        assert backend in problems[0]
+        assert "whitelisted but not wired" in problems[0]
+        assert "faiss" in problems[0]
+        assert "qdrant" in problems[0]
+
+
+def test_wired_backends_match_the_vector_backend_module():
+    from ktem.api.config import WIRED_BACKENDS as api_wired
+    from ktem.index.file.semantica.vector_backend import WIRED_BACKENDS
+
+    assert api_wired == WIRED_BACKENDS
 
 
 def _vector_backend_module():

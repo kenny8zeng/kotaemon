@@ -1005,7 +1005,13 @@ components:
         embedding:
           $ref: "#/components/schemas/EmbeddingInfo"
         vectors:
-          $ref: "#/components/schemas/VectorLeg"
+          oneOf:
+            - $ref: "#/components/schemas/VectorLeg"
+            - type: "null"
+          description: |
+            Measured vector leg of this deployment's configured backend. Null
+            when that backend holds no leg to measure for this knowledge base
+            (no such collection or store directory exists).
         graph:
           $ref: "#/components/schemas/GraphLeg"
         ontology:

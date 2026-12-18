@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from . import ontology as ontology_serializer
-from .config import LOCAL_EMBEDDING_DIM, GroveApiSettings
+from .config import GroveApiSettings
 from .errors import GroveError
 from .index_store import (
     CONFIG_BUSINESS_SCENARIO,
@@ -53,6 +53,7 @@ from .index_store import (
     VectorLegFacts,
     faiss_store_facts,
     graph_facts,
+    graph_name_for,
     qdrant_collection_facts,
     semantica_collection_name,
     stored_ontology,
@@ -102,7 +103,8 @@ class Descriptor:
     kb_id: str
     body: dict[str, Any]
     index: IndexRow
-    vectors: VectorLegFacts
+    #: ``None`` when the configured backend holds no leg to measure for this kb.
+    vectors: VectorLegFacts | None
     state: str
     state_reason: Optional[str]
     version: int
@@ -238,39 +240,22 @@ def _database_mtime() -> datetime:
 # --- legs -----------------------------------------------------------------
 
 
-def _vector_leg(settings: GroveApiSettings, row: IndexRow) -> VectorLegFacts:
-    """The vector leg, preferring a real Qdrant collection over the faiss file.
+def _vector_leg(settings: GroveApiSettings, row: IndexRow) -> VectorLegFacts | None:
+    """Measure the vector leg of this deployment's configured backend.
 
-    A Semantica knowledge base keeps its vectors in the in-process faiss store;
-    those coordinates are not reachable from another process, which is why the
-    descriptor reports ``backend: faiss`` with a null endpoint. When a Qdrant
-    collection with the same name also exists, that one *is* reachable, so it is
-    reported instead.
+    Only ``GROVE_VECTOR_BACKEND`` is probed: a leg belonging to another backend
+    is not this deployment's leg. ``None`` means there is nothing to measure
+    (the qdrant collection or the faiss store directory does not exist); no
+    endpoint, dimension or point count is invented to stand in for it
+    (docs/VECTOR_BACKEND.md §4).
     """
+    backend = settings.vector_backend
     collection = semantica_collection_name(row.kb_id)
-    qdrant = qdrant_collection_facts(settings, collection)
-    if qdrant is not None:
-        return qdrant
-    faiss = faiss_store_facts(_faiss_store_dir(collection))
-    if faiss is not None:
-        return faiss
-    if not row.is_semantica:
-        return VectorLegFacts(
-            backend="qdrant",
-            endpoint=settings.qdrant_url or None,
-            collection=collection,
-            dimension=settings.embedding_dimension or LOCAL_EMBEDDING_DIM,
-            distance="cosine",
-            point_count=0,
-        )
-    return VectorLegFacts(
-        backend="faiss",
-        endpoint=None,
-        collection=collection,
-        dimension=settings.embedding_dimension or LOCAL_EMBEDDING_DIM,
-        distance="cosine",
-        point_count=0,
-    )
+    if backend == "qdrant":
+        return qdrant_collection_facts(settings, collection)
+    if backend == "faiss":
+        return faiss_store_facts(_faiss_store_dir(collection))
+    return None
 
 
 def _faiss_store_dir(collection: str):
@@ -359,7 +344,7 @@ class _State:
 def kb_state(
     settings: GroveApiSettings,
     row: IndexRow,
-    vectors: VectorLegFacts,
+    vectors: VectorLegFacts | None,
     graph_node_count: Optional[int],
     graph_error: Optional[str],
 ) -> _State:
@@ -374,6 +359,12 @@ def kb_state(
             DEFAULT_REBUILDING_RETRY_AFTER,
         )
         return _State("rebuilding", reason, retry_after)
+
+    if vectors is None:
+        collection = semantica_collection_name(row.kb_id)
+        return _State(
+            "degraded", f"vector leg not found for collection {collection}"
+        )
 
     expected = settings.embedding_dimension
     if expected and vectors.point_count > 0 and vectors.dimension != expected:
@@ -424,7 +415,7 @@ def retrieval_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
             or "stored vectors were built by another embedding model",
             retry_after_seconds=DEFAULT_REBUILDING_RETRY_AFTER,
         )
-    if descriptor.vectors.point_count == 0:
+    if descriptor.vectors is None or descriptor.vectors.point_count == 0:
         raise GroveError(
             "kb_not_ready",
             "knowledge base holds no vectors yet",
@@ -486,6 +477,7 @@ def _etag(kb_id: str, version: int, digest: str) -> str:
 
 def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
     """Assemble the descriptor from live measurements of every leg."""
+    collection = semantica_collection_name(row.kb_id)
     vectors = _vector_leg(settings, row)
 
     # The graph name is NOT the vector collection name: the collection carries an
@@ -494,10 +486,13 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
     # type). Using the collection here made graph_facts look for a graph that
     # never exists, so every knowledge base reported an empty graph leg and a
     # degraded state -- and search refused with 503.
+    graph_name = (
+        vectors.graph_name if vectors is not None else graph_name_for(collection)
+    )
     graph_error: Optional[str] = None
     graph_node_count: Optional[int] = None
     try:
-        graph_node_count = graph_facts(settings, vectors.graph_name)
+        graph_node_count = graph_facts(settings, graph_name)
     except GroveError as exc:
         graph_error = exc.message
 
@@ -508,7 +503,11 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
         ontology_serializer.normalize_ontology(ontology_raw) if ontology_raw else None
     )
     reranker_tier, rerank_block = _reranker_capability(settings)
-    grant_vector_directly = settings.allow_direct_access and vectors.backend == "qdrant"
+    grant_vector_directly = (
+        settings.allow_direct_access
+        and vectors is not None
+        and vectors.backend == "qdrant"
+    )
     graph_enabled = graph_node_count is not None and graph_node_count > 0
 
     granted_legs: list[str] = []
@@ -557,14 +556,18 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
         "state": state.state,
         "state_reason": state.reason,
         "embedding": _embedding_block(settings, row),
-        "vectors": {
-            "backend": vectors.backend,
-            "endpoint": vectors.endpoint,
-            "collection": vectors.collection,
-            "dimension": vectors.dimension,
-            "distance": vectors.distance,
-            "point_count": vectors.point_count,
-        },
+        "vectors": (
+            None
+            if vectors is None
+            else {
+                "backend": vectors.backend,
+                "endpoint": vectors.endpoint,
+                "collection": vectors.collection,
+                "dimension": vectors.dimension,
+                "distance": vectors.distance,
+                "point_count": vectors.point_count,
+            }
+        ),
         "graph": {
             "enabled": graph_enabled,
             "backend": "falkordb" if graph_enabled else None,
@@ -578,7 +581,7 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
                 if graph_enabled
                 else None
             ),
-            "graph_name": vectors.graph_name if graph_enabled else None,
+            "graph_name": graph_name if graph_enabled else None,
             "node_label": GRAPH_NODE_LABEL if graph_enabled else None,
             "schema_version": GRAPH_SCHEMA_VERSION if graph_enabled else None,
             "node_count": graph_node_count or 0,
@@ -672,7 +675,11 @@ def _description(row: IndexRow) -> Optional[str]:
     return None
 
 
-def _access_notes(vectors: VectorLegFacts, graph_enabled: bool) -> Optional[str]:
+def _access_notes(
+    vectors: VectorLegFacts | None, graph_enabled: bool
+) -> str | None:
+    if vectors is None:
+        return "未找到部署配置的后端上的向量腿，向量检索不可用。"
     if vectors.backend == "faiss":
         return "向量在 Grove 进程内的 faiss 文件里，没有可直连的端点；" "向量检索只能走 Grove 的 /search、/chat。"
     if not graph_enabled:
