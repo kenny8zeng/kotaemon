@@ -23,6 +23,30 @@ from pathlib import Path
 sys.path.insert(0, "/app/libs/ktem")
 
 
+def resolve_user_id(connection, requested: str) -> str:
+    """Resolve a ``--user`` value to the id stored in ``Source.user``.
+
+    The file index identifies a private file's owner by ``User.id`` (a UUID),
+    not by the username. Seeding with the username leaves every source owned by
+    an id no signed-in user resolves to, so the private-index filter returns no
+    files and chat retrieves nothing. An explicit id (or any value that is not
+    a username) is passed through unchanged for script callers.
+    """
+    from sqlalchemy import column, or_, select, table
+
+    users = table("user", column("id"), column("username_lower"))
+    row = connection.execute(
+        select(users.c.id)
+        .where(
+            or_(users.c.username_lower == requested.lower(), users.c.id == requested)
+        )
+        .limit(1)
+    ).fetchone()
+    if row is None:
+        return requested
+    return row[0]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kb-id", type=int, default=2)
@@ -40,6 +64,7 @@ def main() -> int:
             ),
             {"i": args.kb_id},
         ).fetchone()
+        user_id = resolve_user_id(connection, args.user)
     if row is None:
         raise SystemExit(f"knowledge base {args.kb_id} does not exist")
 
@@ -52,6 +77,13 @@ def main() -> int:
                 f"knowledge base {args.kb_id} has an unreadable config: {exc}"
             ) from exc
     print(f"[seed] kb {row.id} {row.name!r} type={row.index_type}")
+    if user_id == args.user:
+        print(
+            f"[seed] --user {args.user!r} is not a username in the user table; "
+            f"using it as the user id"
+        )
+    else:
+        print(f"[seed] --user {args.user!r} -> user_id {user_id!r}")
 
     index_cls = import_module("ktem.index.file.semantica").SemanticaFileIndex
     index = index_cls(app=None, id=row.id, name=row.name, config=dict(config or {}))
@@ -62,7 +94,7 @@ def main() -> int:
         raise SystemExit(f"corpus is empty: {args.corpus}")
     print(f"[seed] indexing {len(files)} documents from {args.corpus}")
 
-    pipeline = index.get_indexing_pipeline({}, args.user)
+    pipeline = index.get_indexing_pipeline({}, user_id)
     stream = pipeline.stream(files, reindex=True)
     while True:
         try:

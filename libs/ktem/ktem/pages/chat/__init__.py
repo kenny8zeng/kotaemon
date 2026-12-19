@@ -1289,7 +1289,7 @@ class ChatPage(BasePage):
                 components = (selecteds[index.selector],)
             else:
                 components = tuple(selecteds[i] for i in index.selector)
-            if index_ui.get_selected_ids(components):
+            if index_ui.get_selected_ids(components, user_id):
                 return True
         return False
 

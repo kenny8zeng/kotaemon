@@ -29,6 +29,11 @@ DOWNLOAD_MESSAGE = "Start download"
 MAX_FILENAME_LENGTH = 20
 MAX_FILE_COUNT = 200
 
+#: Distinguishes a caller that did not pass user_id from one that passed None
+#: (not signed in). get_selected_ids falls back to the selector's cached user id
+#: only in the former case.
+_UNSET_USER_ID = object()
+
 chat_input_focus_js = """
 function() {
     let chatInput = document.querySelector("#chat-input textarea");
@@ -1749,9 +1754,11 @@ class FileSelector(BasePage):
         self.on_building_ui()
 
     def default(self):
-        if self._app.f_user_management:
-            return "disabled", [], -1
-        return "disabled", [], 1
+        # The file selector always needs a valid mode: the old "disabled"
+        # sentinel is not one of the Radio choices, so the UI rendered with no
+        # option selected and the chat silently searched zero documents.
+        user_id = getattr(getattr(self._app, "user_id", None), "value", None)
+        return "all", [], user_id
 
     def on_building_ui(self):
         default_mode, default_selector, user_id = self.default()
@@ -1797,15 +1804,20 @@ class FileSelector(BasePage):
     def as_gradio_component(self):
         return [self.mode, self.selector, self.selector_user_id]
 
-    def get_selected_ids(self, components):
-        mode, selected, user_id = components[0], components[1], components[2]
+    def get_selected_ids(self, components, user_id=_UNSET_USER_ID):
+        components = components or []
+        mode = components[0] if len(components) > 0 else None
+        selected = components[1] if len(components) > 1 else []
+        if user_id is _UNSET_USER_ID:
+            user_id = components[2] if len(components) > 2 else None
+
         if user_id is None:
             return []
 
-        if mode == "disabled":
+        if mode in (None, "disabled"):
             return []
         elif mode == "select":
-            return selected
+            return selected or []
 
         file_ids = []
         with Session(engine) as session:

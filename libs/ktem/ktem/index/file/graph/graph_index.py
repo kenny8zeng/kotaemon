@@ -25,8 +25,8 @@ class GraphRAGIndex(FileIndex):
     def get_retriever_pipelines(
         self, settings: dict, user_id: int, selected: Any = None
     ) -> list["BaseFileIndexRetriever"]:
-        file_ids = self._selector_ui.get_selected_ids(selected)
-        retrievers = [
+        file_ids = self._selector_ui.get_selected_ids(selected, user_id)
+        retrievers: list[BaseFileIndexRetriever] = [
             GraphRAGRetrieverPipeline(
                 file_ids=file_ids,
                 Index=self._resources["Index"],
