@@ -203,6 +203,9 @@ token 带 `kb_ids` 作用域；作用域外的库返回 **404 而非 403**，避
 
 # 契约一致性：逐 schema/字段比对代码与 spec
 .venv/bin/python scripts/check_grove_api_schema.py --spec grove-openapi.yaml
+
+# 控制台 E2E 烟测（建库 → 重启 → 上传索引 → API 验证 → 清理，见 docs/CONSOLE_SMOKE.md）
+.venv/bin/python scripts/smoke_console_flow.py --help
 ```
 
 自测覆盖：鉴权 401、越权 404、`ETag`→304、请求校验 400、`kb_version_stale` 409、
