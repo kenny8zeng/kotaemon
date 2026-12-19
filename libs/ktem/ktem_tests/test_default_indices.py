@@ -10,9 +10,8 @@ File Collection.
 
 from __future__ import annotations
 
-from theflow.settings import settings as flowsettings
-
 from ktem.index.manager import IndexManager
+from theflow.settings import settings as flowsettings
 
 FILE_INDEX_TYPE = "ktem.index.file.FileIndex"
 SEMANTICA_INDEX_TYPE = "ktem.index.file.semantica.SemanticaFileIndex"
