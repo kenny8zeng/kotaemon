@@ -459,18 +459,12 @@ SEMANTICA_INDICES = [
     }
 ]
 
+# Indices created automatically on application startup when a name is missing
+# (IndexManager.on_application_startup). Grove only offers the Semantica
+# Collection, so the standard File Collection and the opt-in GraphRAG
+# collections are not seeded; their types stay in KH_INDEX_TYPES and remain
+# available for explicit creation. Leaving File Collection here rebuilt it on
+# every restart.
 KH_INDICES = [
-    {
-        "name": "File Collection",
-        "config": {
-            "supported_file_types": (
-                ".png, .jpeg, .jpg, .tiff, .tif, .pdf, .xls, .xlsx, .doc, .docx, "
-                ".pptx, .csv, .html, .mhtml, .txt, .md, .zip"
-            ),
-            "private": True,
-        },
-        "index_type": "ktem.index.file.FileIndex",
-    },
-    *GRAPHRAG_INDICES,
     *SEMANTICA_INDICES,
 ]
