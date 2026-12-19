@@ -159,3 +159,85 @@ def test_validate_index_result_rejects_failed_output():
         smoke.validate_index_result(["❌ | doc.md: parse error"], "doc.md")
     with pytest.raises(smoke.SmokeError, match="did not report success"):
         smoke.validate_index_result([None, "Error: boom"], "doc.md")
+
+
+def test_compute_baseline_ids_excludes_smoke_index_in_resume_mode():
+    smoke = _smoke_module()
+
+    assert smoke.compute_baseline_ids(["2", "3"], "3") == ["2"]
+    assert smoke.compute_baseline_ids(["2", "3"], None) == ["2", "3"]
+
+
+def test_verify_cleanup_passes_when_baseline_remains_and_smoke_index_is_gone():
+    smoke = _smoke_module()
+
+    smoke.verify_cleanup(["2"], "3", ["2"])
+    smoke.verify_cleanup(["2"], "3", ["2", "4"])
+
+    with pytest.raises(smoke.SmokeError, match="missing baseline"):
+        smoke.verify_cleanup(["2"], "3", [])
+    with pytest.raises(smoke.SmokeError, match="still lists deleted index"):
+        smoke.verify_cleanup(["2"], "3", ["2", "3"])
+
+
+def test_keep_skips_cleanup_and_verification(tmp_path, monkeypatch):
+    smoke = _smoke_module()
+    doc = tmp_path / "doc.md"
+    doc.write_text("hello")
+    module_globals = smoke.main.__globals__
+
+    class FakeApi:
+        def __init__(self, base_url, api_key, timeout):
+            pass
+
+        def list_kbs(self):
+            return [{"kb_id": "2"}, {"kb_id": "3"}]
+
+    def fail_cleanup(*args, **kwargs):
+        raise AssertionError("cleanup_index must not be called with --keep")
+
+    monkeypatch.setitem(module_globals, "ApiClient", FakeApi)
+    monkeypatch.setitem(module_globals, "get_console_config", lambda *a, **k: {})
+    monkeypatch.setitem(
+        module_globals, "find_index_fn", lambda *a, **k: (1, "index_fn")
+    )
+    monkeypatch.setitem(
+        module_globals, "upload_document", lambda *a, **k: ["uploaded/doc.md"]
+    )
+    monkeypatch.setitem(
+        module_globals,
+        "index_uploaded_file",
+        lambda *a, **k: ["✅ | doc.md"],
+    )
+    monkeypatch.setitem(
+        module_globals,
+        "wait_for_vectors",
+        lambda *a, **k: {"name": "smoke", "vectors": {"point_count": 1}},
+    )
+    monkeypatch.setitem(
+        module_globals,
+        "verify_chat",
+        lambda *a, **k: {"answer": "ok", "citations": [{"file_name": "doc.md"}]},
+    )
+    monkeypatch.setitem(module_globals, "cleanup_index", fail_cleanup)
+
+    assert (
+        smoke.main(
+            [
+                "--console-url",
+                "http://console",
+                "--api-url",
+                "http://api",
+                "--api-key",
+                "token",
+                "--doc",
+                str(doc),
+                "--kb-name",
+                "smoke",
+                "--kb-id",
+                "3",
+                "--keep",
+            ]
+        )
+        == smoke.EXIT_OK
+    )

@@ -10,8 +10,8 @@ checks the result through the Grove API:
     inputs, so the named /call endpoint cannot run it)
     verify GET /kbs/{id} reports vectors.point_count > 0 and POST /kbs/{id}/chat
     returns an answer with citations
-    delete the index via POST /call/delete_index and confirm GET /kbs matches
-    the listing captured before the run
+    delete the index via POST /call/delete_index and confirm every knowledge
+    base from before the run remains while the smoke index is gone
 
 Instance addresses and the API token are read from arguments or environment
 variables (GROVE_CONSOLE_URL, GROVE_API_URL, GROVE_API_KEY); nothing is baked
@@ -620,6 +620,34 @@ def print_manual_restart(
     )
 
 
+def compute_baseline_ids(kb_ids: list[str], smoke_kb_id: Optional[str]) -> list[str]:
+    """Knowledge bases that existed before this smoke run.
+
+    A resumed run (``--kb-id``) starts after the smoke index was already
+    created, so its id has to be removed from the baseline captured from
+    ``GET /kbs``.
+    """
+    if smoke_kb_id is None:
+        return list(kb_ids)
+    return [kb_id for kb_id in kb_ids if kb_id != smoke_kb_id]
+
+
+def verify_cleanup(
+    baseline_ids: list[str], smoke_kb_id: str, after_ids: list[str]
+) -> None:
+    """Confirm cleanup kept every prior knowledge base and deleted the smoke one."""
+    missing = [kb_id for kb_id in baseline_ids if kb_id not in after_ids]
+    if missing:
+        raise SmokeError(
+            f"GET /kbs after cleanup is {after_ids}, missing baseline {missing}"
+        )
+    if smoke_kb_id in after_ids:
+        raise SmokeError(
+            f"GET /kbs after cleanup still lists deleted index {smoke_kb_id}: "
+            f"{after_ids}"
+        )
+
+
 def cleanup_index(console_url: str, kb_id: str, timeout: float) -> None:
     try:
         kb_id_arg: Any = int(kb_id)
@@ -787,11 +815,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     log(f"kb name: {kb_name}")
 
     get_console_config(console_url)
-    baseline_ids = [str(item.get("kb_id")) for item in api.list_kbs()]
+    kb_id: Optional[str] = str(args.kb_id) if args.kb_id is not None else None
+    baseline_ids = compute_baseline_ids(
+        [str(item.get("kb_id")) for item in api.list_kbs()], kb_id
+    )
     log(f"baseline knowledge bases: {baseline_ids}")
 
     fn_index: Optional[int] = None
-    kb_id: Optional[str] = str(args.kb_id) if args.kb_id is not None else None
     if kb_id is None:
         existing_names = {
             name for _id, name in list_console_indices(console_url, args.timeout)
@@ -889,11 +919,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         cleaned = True
 
         after_ids = [str(item.get("kb_id")) for item in api.list_kbs()]
-        if after_ids != baseline_ids:
-            raise SmokeError(
-                f"GET /kbs after cleanup is {after_ids}, expected {baseline_ids}"
-            )
-        log(f"GET /kbs matches baseline: {after_ids}")
+        verify_cleanup(baseline_ids, kb_id, after_ids)
+        log(f"GET /kbs after cleanup ok: {after_ids}")
         print_cleanup_residuals(kb_id)
         succeeded = True
         return EXIT_OK
