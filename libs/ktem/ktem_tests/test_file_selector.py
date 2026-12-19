@@ -18,11 +18,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Column, String, create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
-
 from ktem.index.file.index import FileIndex
 from ktem.index.file.ui import FileSelector
+from sqlalchemy import Column, String, create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
 
 Base = declarative_base()
 
@@ -103,9 +102,7 @@ def test_search_all_falls_back_to_cached_user_for_legacy_callers(source_engine):
 def test_select_mode_returns_explicit_selection(source_engine):
     selector = _selector()
 
-    assert selector.get_selected_ids(["select", ["f3"], "u1"], user_id="u1") == [
-        "f3"
-    ]
+    assert selector.get_selected_ids(["select", ["f3"], "u1"], user_id="u1") == ["f3"]
 
 
 def test_disabled_mode_returns_nothing(source_engine):

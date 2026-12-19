@@ -8,10 +8,10 @@ a UUID; every private-index lookup then filtered the five documents out.
 
 from __future__ import annotations
 
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
-import runpy
 from sqlalchemy import Column, MetaData, String, Table, create_engine
 
 USERS = [
