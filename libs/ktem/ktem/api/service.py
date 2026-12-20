@@ -775,6 +775,7 @@ class KnowledgeBaseService:
             # what it was given, so cite it in rank order rather than inventing
             # a provenance narrower than the truth.
             citations = _citations("", evidence, include_context)
+        reranked_by = self._reranked_by(descriptor) if options["rerank"] else None
         return {
             "kb_id": descriptor.kb_id,
             "kb_version": descriptor.version,
@@ -783,7 +784,7 @@ class KnowledgeBaseService:
             "citations": citations,
             "grounded": grounded,
             "model": self.settings.chat_model or None,
-            "degraded": self._degraded(descriptor, options, None),
+            "degraded": self._degraded(descriptor, options, reranked_by),
             "took_ms": _elapsed_ms(started),
         }
 

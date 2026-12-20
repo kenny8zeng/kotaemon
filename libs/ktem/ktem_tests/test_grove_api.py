@@ -641,6 +641,7 @@ def test_chat_returns_a_grounded_answer_with_citations(client):
     assert [citation["index"] for citation in body["citations"]] == [1]
     assert body["citations"][0]["chunk_id"] == "vec_1"
     assert body["model"] == "qwen3.8-27b"
+    assert body["degraded"] is False
 
 
 def test_chat_marks_an_unsupported_question_as_not_grounded(client, service):
