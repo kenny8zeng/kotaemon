@@ -1,9 +1,12 @@
-"""Read-only view of the stores behind a Grove knowledge base.
+"""View of the stores behind a Grove knowledge base, plus the API's own tables.
 
-The API never writes: a knowledge base is a ``ktem__index`` row plus the legs
-its index type owns, and the descriptor is a *projection* of those, not a second
-source of truth. So everything here opens the SQLite database read-only and
-measures the legs live rather than trusting anything cached in the config.
+The API never writes a knowledge base: a knowledge base is a ``ktem__index`` row
+plus the legs its index type owns, and the descriptor is a *projection* of
+those, not a second source of truth. So everything about a knowledge base opens
+the SQLite database read-only and measures the legs live rather than trusting
+anything cached in the config. The one table the API owns is
+``grove__api_tokens`` (managed bearer tokens), whose write path opens the same
+database read-write inside ``BEGIN IMMEDIATE``.
 
 What lives where (verified against the running deployment, see
 知识库即服务-契约设计与验证.md §2):
@@ -22,8 +25,11 @@ that keeps its data elsewhere.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,11 +43,18 @@ __all__ = [
     "GRAPH_NODE_LABEL",
     "GRAPH_SCHEMA_VERSION",
     "IndexRow",
+    "TokenRecord",
     "index_db_path",
     "load_index_row",
     "list_index_rows",
     "write_index_config",
+    "doc_count",
     "stored_ontology",
+    "hash_token",
+    "create_token_record",
+    "list_token_records",
+    "find_token_by_hash",
+    "delete_token_record",
     "VectorLegFacts",
     "faiss_store_facts",
     "qdrant_collection_facts",
@@ -73,6 +86,10 @@ CONFIG_ONTOLOGY_UPDATED_AT = "obie_ontology_updated_at"
 CONFIG_ONTOLOGY = "obie_ontology"
 CONFIG_BUSINESS_SCENARIO = "obie_business_scenario"
 CONFIG_DESCRIPTION = "grove_description"
+
+#: Managed bearer tokens live in the index database next to ``ktem__index`` so a
+#: deployment has one file to back up and one lock to reason about. The
+#: plaintext is never stored: only its SHA-256 hex digest is.
 
 
 def index_db_path() -> Path:
@@ -226,6 +243,243 @@ def _as_index_id(kb_id: str) -> Any:
         return int(kb_id)
     except (TypeError, ValueError):
         return kb_id
+
+
+def doc_count(kb_id: str) -> int:
+    """Number of documents attached to a knowledge base.
+
+    The file table (``grove__files``) arrives with the file endpoints; until
+    then the count is the index's own source table -- one row per indexed
+    document. A kb without a source table yet holds no documents.
+    """
+    if not kb_id.isalnum():
+        return 0
+    path = index_db_path()
+    if not path.is_file():
+        return 0
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            row = connection.execute(
+                f"SELECT COUNT(*) FROM index__{kb_id}__source"  # noqa: S608
+            ).fetchone()
+        except sqlite3.Error:
+            return 0
+    finally:
+        connection.close()
+    return int(row[0]) if row else 0
+
+
+# --- managed tokens -------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TokenRecord:
+    """One ``grove__api_tokens`` row; never carries the plaintext or the hash."""
+
+    token_id: str
+    name: str
+    role: str
+    kb_ids: tuple[str, ...] | None
+    created_at: str
+
+
+def hash_token(token: str) -> str:
+    """The SHA-256 hex digest stored in place of a token's plaintext."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _token_record(
+    token_id: str, name: str, role: str, raw_kb_ids: Any, created_at: str
+) -> TokenRecord:
+    kb_ids: tuple[str, ...] | None = None
+    if raw_kb_ids not in (None, ""):
+        try:
+            parsed = json.loads(raw_kb_ids)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, list):
+            kb_ids = tuple(str(item) for item in parsed)
+    return TokenRecord(
+        token_id=str(token_id),
+        name=str(name),
+        role=str(role),
+        kb_ids=kb_ids,
+        created_at=str(created_at),
+    )
+
+
+def create_token_record(
+    *,
+    token_id: str,
+    name: str,
+    role: str,
+    kb_ids: tuple[str, ...] | None,
+    token_hash: str,
+    created_at: str,
+) -> None:
+    """Insert one managed token, creating the table on first use.
+
+    ``BEGIN IMMEDIATE`` so two concurrent issuances cannot interleave, and the
+    DDL runs inside the same transaction so a fresh deployment needs no
+    migration step.
+    """
+    path = index_db_path()
+    if not path.is_file():
+        raise GroveError(
+            "upstream_unavailable",
+            f"token store unavailable: database not found at {path}",
+        )
+    connection = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS grove__api_tokens ("
+                "token_id TEXT PRIMARY KEY, "
+                "token_name TEXT NOT NULL, "
+                "role TEXT NOT NULL, "
+                "kb_ids TEXT, "
+                "token_hash TEXT NOT NULL, "
+                "created_at TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT INTO grove__api_tokens "
+                "(token_id, token_name, role, kb_ids, token_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    token_id,
+                    name,
+                    role,
+                    (
+                        None
+                        if kb_ids is None
+                        else json.dumps(list(kb_ids), ensure_ascii=False)
+                    ),
+                    token_hash,
+                    created_at,
+                ),
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
+            raise
+    except GroveError:
+        raise
+    except sqlite3.Error as exc:
+        raise GroveError(
+            "upstream_unavailable", f"cannot write the token store: {exc}"
+        ) from exc
+    finally:
+        connection.close()
+
+
+def list_token_records() -> list[TokenRecord]:
+    """Every managed token, newest first."""
+    path = index_db_path()
+    if not path.is_file():
+        return []
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            rows = connection.execute(
+                "SELECT token_id, token_name, role, kb_ids, created_at "
+                "FROM grove__api_tokens "
+                "ORDER BY created_at DESC, token_id DESC"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise GroveError(
+                "upstream_unavailable", f"token store unreadable: {exc}"
+            ) from exc
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable", f"token store unreadable: {exc}"
+            ) from exc
+    finally:
+        connection.close()
+    return [_token_record(*row) for row in rows]
+
+
+def find_token_by_hash(token_hash: str) -> TokenRecord | None:
+    """The managed token whose stored digest equals ``token_hash``.
+
+    A deployment that never issued a managed token has no table; that is "no
+    such token" (401), not a store failure. The digest comparison itself uses
+    ``secrets.compare_digest`` so a lookup cannot be narrowed by timing.
+    """
+    path = index_db_path()
+    if not path.is_file():
+        return None
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            row = connection.execute(
+                "SELECT token_id, token_name, role, kb_ids, token_hash, created_at "
+                "FROM grove__api_tokens WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise GroveError(
+                "upstream_unavailable", f"token store unreadable: {exc}"
+            ) from exc
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable", f"token store unreadable: {exc}"
+            ) from exc
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    stored_hash = row[4]
+    if not isinstance(stored_hash, str) or not secrets.compare_digest(
+        stored_hash, token_hash
+    ):
+        return None
+    return _token_record(row[0], row[1], row[2], row[3], row[5])
+
+
+def delete_token_record(token_id: str) -> bool:
+    """Delete one managed token; ``True`` when a row was removed."""
+    path = index_db_path()
+    if not path.is_file():
+        raise GroveError(
+            "upstream_unavailable",
+            f"token store unavailable: database not found at {path}",
+        )
+    connection = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+    deleted = False
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = connection.execute(
+                "DELETE FROM grove__api_tokens WHERE token_id = ?", (token_id,)
+            )
+            deleted = cursor.rowcount > 0
+            connection.execute("COMMIT")
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                with contextlib.suppress(sqlite3.Error):
+                    connection.execute("ROLLBACK")
+                return False
+            raise
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
+            raise
+    except GroveError:
+        raise
+    except sqlite3.Error as exc:
+        raise GroveError(
+            "upstream_unavailable", f"cannot write the token store: {exc}"
+        ) from exc
+    finally:
+        connection.close()
+    return deleted
 
 
 def semantica_collection_name(kb_id: str) -> str:

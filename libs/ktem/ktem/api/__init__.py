@@ -1,4 +1,4 @@
-"""Grove's knowledge-base service: the seven read-only endpoints of the contract.
+"""Grove's knowledge-base service: the read-only surface plus v2 token auth.
 
 Entry points:
 

@@ -148,16 +148,33 @@ _S = _S
 _ERROR_CODES = (
     "invalid_request",
     "unauthorized",
+    "forbidden",
     "not_found",
+    "conflict",
+    "kb_version_stale",
+    "payload_too_large",
+    "unsupported_media_type",
+    "rate_limited",
     "kb_rebuilding",
     "kb_not_ready",
-    "kb_version_stale",
-    "rate_limited",
     "upstream_unavailable",
     "internal",
 )
 
-_KB_STATES = ("ready", "rebuilding", "migration_pending", "degraded")
+_KB_STATES = (
+    "provisioning",
+    "ready",
+    "rebuilding",
+    "migration_pending",
+    "degraded",
+    "deleting",
+)
+
+_TOKEN_ROLES = ("reader", "writer", "admin")
+
+_FILE_STATUSES = ("pending", "indexing", "ready", "failed")
+
+_INDEX_TYPES = ("semantica", "collection")
 
 _RETRIEVAL_MODES = ("vector", "vector_rerank")
 
@@ -173,6 +190,17 @@ SCHEMAS: dict[str, ObjectSpec] = {
     "KbState": ObjectSpec(
         fields={},
         scalar=FieldSpec(_STRING, enum=_KB_STATES),
+    ),
+    # `FileStatus` and `TokenRole` are scalars for the same reason as `KbState`:
+    # the spec names a string enum with no fields, and fields that reference them
+    # mirror the enum inline (see `_S.string(..., schema=...)`).
+    "FileStatus": ObjectSpec(
+        fields={},
+        scalar=FieldSpec(_STRING, enum=_FILE_STATUSES),
+    ),
+    "TokenRole": ObjectSpec(
+        fields={},
+        scalar=FieldSpec(_STRING, enum=_TOKEN_ROLES),
     ),
     "ErrorEnvelope": ObjectSpec(
         fields={
@@ -197,6 +225,53 @@ SCHEMAS: dict[str, ObjectSpec] = {
             "checks": _S.map_of("enum:ok,degraded,error,disabled"),
         },
         required=("status", "version", "checks"),
+    ),
+    # --- auth -------------------------------------------------------------
+    "WhoAmI": ObjectSpec(
+        fields={
+            "token_id": _S.string(),
+            "name": _S.string(),
+            "role": _S.string(enum=_TOKEN_ROLES, schema="TokenRole"),
+            "kb_ids": _S.array_scalar(_STRING, nullable=True),
+            "bootstrap": _S.boolean(),
+        },
+        required=("token_id", "name", "role", "kb_ids", "bootstrap"),
+    ),
+    "CreateTokenRequest": ObjectSpec(
+        fields={
+            "name": _S.string(),
+            "role": _S.string(enum=_TOKEN_ROLES, schema="TokenRole"),
+            "kb_ids": _S.array_scalar(_STRING, nullable=True),
+        },
+        required=("name", "role"),
+    ),
+    "TokenIssued": ObjectSpec(
+        fields={
+            "token_id": _S.string(),
+            "name": _S.string(),
+            "role": _S.string(enum=_TOKEN_ROLES, schema="TokenRole"),
+            "kb_ids": _S.array_scalar(_STRING, nullable=True),
+            "created_at": _S.string(format="date-time"),
+            "token": _S.string(),
+        },
+        required=("token_id", "name", "role", "kb_ids", "created_at", "token"),
+    ),
+    "TokenSummary": ObjectSpec(
+        fields={
+            "token_id": _S.string(),
+            "name": _S.string(),
+            "role": _S.string(enum=_TOKEN_ROLES, schema="TokenRole"),
+            "kb_ids": _S.array_scalar(_STRING, nullable=True),
+            "created_at": _S.string(format="date-time"),
+        },
+        required=("token_id", "name", "role", "kb_ids", "created_at"),
+    ),
+    "TokenList": ObjectSpec(
+        fields={
+            "items": _S.array_of("TokenSummary"),
+            "next_cursor": _S.string(nullable=True),
+        },
+        required=("items",),
     ),
     # --- knowledge bases --------------------------------------------------
     "KbSummary": ObjectSpec(
@@ -224,6 +299,28 @@ SCHEMAS: dict[str, ObjectSpec] = {
             "next_cursor": _S.string(nullable=True),
         },
         required=("items",),
+    ),
+    "CreateKbRequest": ObjectSpec(
+        fields={
+            "name": _S.string(),
+            "description": _S.string(nullable=True),
+            "index_type": _S.string(enum=_INDEX_TYPES),
+        },
+        required=("name",),
+    ),
+    "UpdateKbRequest": ObjectSpec(
+        fields={
+            "name": _S.string(),
+            "description": _S.string(nullable=True),
+            "expected_version": _S.integer(nullable=True, minimum=1),
+        },
+    ),
+    "KbDeletion": ObjectSpec(
+        fields={
+            "kb_id": _S.string(),
+            "state": _S.string(enum=_KB_STATES, schema="KbState"),
+        },
+        required=("kb_id", "state"),
     ),
     "EmbeddingInfo": ObjectSpec(
         fields={
@@ -342,6 +439,8 @@ SCHEMAS: dict[str, ObjectSpec] = {
             "etag": _S.string(),
             "state": _S.string(enum=_KB_STATES, schema="KbState"),
             "state_reason": _S.string(nullable=True),
+            "index_type": _S.string(enum=_INDEX_TYPES),
+            "doc_count": _S.integer(minimum=0),
             "embedding": _S.ref("EmbeddingInfo"),
             # ``oneOf: [VectorLeg, null]``: the field is always present, and is
             # null when the configured backend holds no leg to measure.
@@ -360,6 +459,8 @@ SCHEMAS: dict[str, ObjectSpec] = {
             "version",
             "etag",
             "state",
+            "index_type",
+            "doc_count",
             "embedding",
             "vectors",
             "graph",
@@ -367,6 +468,44 @@ SCHEMAS: dict[str, ObjectSpec] = {
             "retrieval",
             "access",
         ),
+    ),
+    # --- files ------------------------------------------------------------
+    "FileObject": ObjectSpec(
+        fields={
+            "file_id": _S.string(),
+            "file_name": _S.string(),
+            "content_type": _S.string(nullable=True),
+            "size_bytes": _S.integer(minimum=0),
+            "status": _S.string(enum=_FILE_STATUSES, schema="FileStatus"),
+            "status_reason": _S.string(nullable=True),
+            "chunk_count": _S.integer(minimum=0),
+            "created_at": _S.string(format="date-time"),
+            "updated_at": _S.string(format="date-time"),
+            "indexed_at": _S.string(nullable=True, format="date-time"),
+        },
+        required=(
+            "file_id",
+            "file_name",
+            "size_bytes",
+            "status",
+            "chunk_count",
+            "created_at",
+            "updated_at",
+        ),
+    ),
+    "FileList": ObjectSpec(
+        fields={
+            "kb_id": _S.string(),
+            "items": _S.array_of("FileObject"),
+            "next_cursor": _S.string(nullable=True),
+        },
+        required=("kb_id", "items"),
+    ),
+    "FileUpload": ObjectSpec(
+        fields={
+            "file": _S.string(format="binary"),
+        },
+        required=("file",),
     ),
     # --- retrieval requests ----------------------------------------------
     "SearchFilters": ObjectSpec(

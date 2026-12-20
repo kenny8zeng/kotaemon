@@ -15,11 +15,12 @@ about that write.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import sqlite3
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -41,7 +42,7 @@ from ktem.api.errors import (
     error_response,
 )
 from ktem.api.schema import SCHEMAS, validate_payload
-from ktem.api.service import Evidence, KnowledgeBaseService
+from ktem.api.service import Evidence, Identity, KnowledgeBaseService, authorize
 
 API_KEY = "test-key-not-a-real-secret-0123456789"
 
@@ -111,16 +112,20 @@ class _FakeService(KnowledgeBaseService):
 
     # -- seams ---------------------------------------------------------
 
-    def descriptor(self, kb_id: str):
+    def descriptor(self, kb_id: str, identity: Any = None):
+        ident = self._identity(identity)
+        if not ident.in_scope(kb_id):
+            raise GroveError("not_found", "knowledge base not found")
         if kb_id in self.errors:
             raise self.errors[kb_id]
         if kb_id not in self.descriptors:
             raise GroveError("not_found", "knowledge base not found")
         return self.descriptors[kb_id]
 
-    def scoped_ids(self):
+    def scoped_ids(self, identity: Any = None):
         """The deployment's knowledge bases, standing in for the index database."""
-        return list(self.descriptors)
+        ident = self._identity(identity)
+        return [kb_id for kb_id in self.descriptors if ident.in_scope(kb_id)]
 
     def _retrieve(self, descriptor, options):
         self.searches.append({"kb_id": descriptor.kb_id, **options})
@@ -142,7 +147,7 @@ def _descriptor_stub(
     version: int = 7,
     backend: str = "faiss",
     rerank: bool = True,
-    ontology: Optional[dict] = None,
+    ontology: dict | None = None,
     graph_enabled: bool = True,
 ):
     """A ``Descriptor`` with the shape ``build_descriptor`` produces.
@@ -199,7 +204,7 @@ def _descriptor_stub(
             "updated_at": "2026-11-30T16:20:00+08:00",
         }
     body = {
-        "schema_version": "1",
+        "schema_version": "2",
         "kb_id": kb_id,
         "name": idex.name,
         "description": "退货、保修、物流口径",
@@ -209,6 +214,8 @@ def _descriptor_stub(
         "etag": f'W/"kb-{kb_id}-v{version}-9f3a1c"',
         "state": state,
         "state_reason": None if state == "ready" else "test fixture",
+        "index_type": "semantica",
+        "doc_count": 2,
         "embedding": {"provider": "local", "model": "BAAI/bge-small-zh-v1.5"},
         "vectors": {
             "backend": vectors.backend,
@@ -379,7 +386,7 @@ def test_contract_is_served_without_a_token(client, monkeypatch, tmp_path):
     assert response.status_code == 200
     spec = response.json()
     assert "/kbs/{kb_id}/search" in spec["paths"]
-    assert len(spec["paths"]) == 7
+    assert len(spec["paths"]) == 15
     # Serving the spec must not open the data endpoints.
     assert client.get("/kbs").status_code == 401
 
@@ -1382,6 +1389,14 @@ def test_unwired_backend_reports_null_vectors(
 # ---------------------------------------------------------------------------
 
 
+def test_settings_default_and_read_max_upload_bytes(monkeypatch):
+    assert GroveApiSettings().max_upload_bytes == 50 * 1024 * 1024
+
+    monkeypatch.setenv("GROVE_MAX_UPLOAD_BYTES", "1048576")
+
+    assert GroveApiSettings.from_env().max_upload_bytes == 1048576
+
+
 def test_settings_refuse_to_serve_without_a_token():
     settings = GroveApiSettings(api_key="", qdrant_url="http://q:6333", graph_host="g")
 
@@ -1817,3 +1832,361 @@ def test_schemas_cover_every_response_the_service_emits():
         "ChatRequest",
     ):
         assert name in SCHEMAS
+
+
+# ---------------------------------------------------------------------------
+# v2 auth, tokens and permissions
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def token_db(tmp_path, monkeypatch) -> Path:
+    """Index database with the two knowledge bases the token tests reference."""
+    path = tmp_path / "sql.db"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE ktem__index (id INTEGER PRIMARY KEY, name TEXT, "
+        "index_type TEXT, config JSON)"
+    )
+    for kb_id in (2, 5):
+        connection.execute(
+            "INSERT INTO ktem__index VALUES (?, ?, ?, ?)",
+            (
+                kb_id,
+                f"知识库 {kb_id}",
+                "ktem.index.file.semantica.SemanticaFileIndex",
+                "{}",
+            ),
+        )
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("GROVE_INDEX_DB", str(path))
+    return path
+
+
+@pytest.fixture
+def admin_settings() -> GroveApiSettings:
+    """Unscoped bootstrap admin: ``GROVE_KB_IDS`` is empty, so it can manage tokens."""
+    return GroveApiSettings(
+        api_key=API_KEY,
+        vector_backend="qdrant",
+        qdrant_url="http://qdrant.test:6333",
+        graph_host="falkordb.test",
+    )
+
+
+@pytest.fixture
+def admin_service(admin_settings: GroveApiSettings) -> _FakeService:
+    fake = _FakeService(admin_settings)
+    fake.descriptors["2"] = _descriptor_stub(admin_settings, "2", ontology=ONTOLOGY)
+    fake.descriptors["5"] = _descriptor_stub(
+        admin_settings, "5", backend="qdrant", graph_enabled=False
+    )
+    fake.evidence = _evidence()
+    return fake
+
+
+@pytest.fixture
+def admin_client(
+    admin_settings: GroveApiSettings, admin_service: _FakeService, token_db: Path
+) -> TestClient:
+    return TestClient(
+        create_app(admin_settings, admin_service, validate_responses=True)
+    )
+
+
+def _issue_token(client: TestClient, **body: Any):
+    payload: dict[str, Any] = {"name": "客服应用", "role": "reader"}
+    payload.update(body)
+    return client.post("/auth/tokens", headers=_auth(), json=payload)
+
+
+def test_whoami_reports_the_bootstrap_token(admin_client):
+    response = admin_client.get("/auth/whoami", headers=_auth())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_payload("WhoAmI", body) == []
+    assert body == {
+        "token_id": "bootstrap",
+        "name": "GROVE_API_KEY",
+        "role": "admin",
+        "kb_ids": None,
+        "bootstrap": True,
+    }
+
+
+def test_whoami_reports_a_scoped_bootstrap_token(client):
+    """With ``GROVE_KB_IDS`` set the bootstrap token is a scoped admin."""
+    response = client.get("/auth/whoami", headers=_auth())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_payload("WhoAmI", body) == []
+    assert body["kb_ids"] == ["2", "5"]
+    assert body["bootstrap"] is True
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("get", "/auth/whoami"),
+        ("get", "/auth/tokens"),
+        ("post", "/auth/tokens"),
+        ("delete", "/auth/tokens/tok_7f2a11"),
+    ],
+)
+def test_auth_endpoints_require_a_token(admin_client, method, path):
+    response = getattr(admin_client, method)(path)
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+
+
+def test_issue_token_returns_the_plaintext_exactly_once(admin_client, token_db):
+    response = _issue_token(admin_client, kb_ids=["2"])
+
+    assert response.status_code == 201
+    issued = response.json()
+    assert validate_payload("TokenIssued", issued) == []
+    assert issued["token_id"].startswith("tok_")
+    assert issued["token"].startswith("grv_")
+    assert issued["kb_ids"] == ["2"]
+
+    # Only the digest is stored, never the plaintext.
+    connection = sqlite3.connect(token_db)
+    row = connection.execute(
+        "SELECT token_name, role, kb_ids, token_hash FROM grove__api_tokens "
+        "WHERE token_id = ?",
+        (issued["token_id"],),
+    ).fetchone()
+    connection.close()
+    assert row == (
+        "客服应用",
+        "reader",
+        json.dumps(["2"]),
+        hashlib.sha256(issued["token"].encode("utf-8")).hexdigest(),
+    )
+    assert row[3] != issued["token"]
+
+    listing = admin_client.get("/auth/tokens", headers=_auth())
+    assert listing.status_code == 200
+    assert validate_payload("TokenList", listing.json()) == []
+    assert issued["token"] not in listing.text
+    assert [item["token_id"] for item in listing.json()["items"]] == [
+        issued["token_id"]
+    ]
+    assert "token" not in listing.json()["items"][0]
+
+
+def test_issued_token_authenticates_with_its_identity(admin_client):
+    issued = _issue_token(admin_client, role="writer", kb_ids=["5"]).json()
+
+    whoami = admin_client.get("/auth/whoami", headers=_auth(issued["token"]))
+    assert whoami.status_code == 200
+    assert validate_payload("WhoAmI", whoami.json()) == []
+    assert whoami.json() == {
+        "token_id": issued["token_id"],
+        "name": "客服应用",
+        "role": "writer",
+        "kb_ids": ["5"],
+        "bootstrap": False,
+    }
+
+    listed = admin_client.get("/kbs", headers=_auth(issued["token"]))
+    assert listed.status_code == 200
+    assert [item["kb_id"] for item in listed.json()["items"]] == ["5"]
+
+
+def test_kb_ids_null_grants_every_knowledge_base(admin_client):
+    issued = _issue_token(admin_client, name="文档同步任务", role="writer", kb_ids=None)
+    assert issued.status_code == 201
+    assert issued.json()["kb_ids"] is None
+    token = issued.json()["token"]
+
+    listed = admin_client.get("/kbs", headers=_auth(token))
+    assert [item["kb_id"] for item in listed.json()["items"]] == ["2", "5"]
+    whoami = admin_client.get("/auth/whoami", headers=_auth(token))
+    assert whoami.json()["kb_ids"] is None
+
+
+def test_create_token_rejects_unknown_or_empty_kb_ids(admin_client):
+    unknown = _issue_token(admin_client, kb_ids=["999"])
+    assert unknown.status_code == 400
+    error = unknown.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert error["details"]["field"] == "kb_ids"
+    assert error["details"]["missing"] == ["999"]
+
+    empty = _issue_token(admin_client, kb_ids=[])
+    assert empty.status_code == 400
+    assert empty.json()["error"]["details"]["field"] == "kb_ids"
+
+
+def test_create_token_validates_name_and_role(admin_client):
+    blank_name = _issue_token(admin_client, name="  ")
+    assert blank_name.status_code == 400
+    assert blank_name.json()["error"]["details"]["field"] == "name"
+
+    bad_role = _issue_token(admin_client, role="owner")
+    assert bad_role.status_code == 400
+    assert bad_role.json()["error"]["code"] == "invalid_request"
+
+
+def test_scoped_admin_cannot_manage_tokens(client):
+    """The scoped bootstrap token gets 403 unscoped_admin_required everywhere."""
+    for method, path, kwargs in (
+        ("post", "/auth/tokens", {"json": {"name": "x", "role": "reader"}}),
+        ("get", "/auth/tokens", {}),
+        ("delete", "/auth/tokens/tok_7f2a11", {}),
+    ):
+        response = getattr(client, method)(path, headers=_auth(), **kwargs)
+
+        assert response.status_code == 403
+        error = response.json()["error"]
+        assert error["code"] == "forbidden"
+        assert error["details"]["reason"] == "unscoped_admin_required"
+
+
+def test_managed_reader_and_scoped_admin_cannot_manage_tokens(admin_client):
+    reader = _issue_token(admin_client, role="reader").json()["token"]
+    scoped_admin = _issue_token(admin_client, role="admin", kb_ids=["2"]).json()[
+        "token"
+    ]
+
+    for token in (reader, scoped_admin):
+        response = admin_client.get("/auth/tokens", headers=_auth(token))
+
+        assert response.status_code == 403
+        error = response.json()["error"]
+        assert error["code"] == "forbidden"
+        assert error["details"]["reason"] == "unscoped_admin_required"
+
+
+def test_revoked_token_answers_401_immediately(admin_client):
+    issued = _issue_token(admin_client).json()
+    token = issued["token"]
+    assert admin_client.get("/kbs", headers=_auth(token)).status_code == 200
+
+    revoked = admin_client.delete(f"/auth/tokens/{issued['token_id']}", headers=_auth())
+
+    assert revoked.status_code == 204
+    assert revoked.content == b""
+    assert admin_client.get("/kbs", headers=_auth(token)).status_code == 401
+    assert admin_client.get("/auth/whoami", headers=_auth(token)).status_code == 401
+    listing = admin_client.get("/auth/tokens", headers=_auth()).json()
+    assert listing["items"] == []
+
+
+def test_revoking_the_calling_token_is_allowed(admin_client):
+    issued = _issue_token(admin_client, role="admin", kb_ids=None).json()
+
+    response = admin_client.delete(
+        f"/auth/tokens/{issued['token_id']}", headers=_auth(issued["token"])
+    )
+
+    assert response.status_code == 204
+    assert admin_client.get("/kbs", headers=_auth(issued["token"])).status_code == 401
+
+
+def test_bootstrap_token_cannot_be_revoked(admin_client):
+    response = admin_client.delete("/auth/tokens/bootstrap", headers=_auth())
+
+    assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "conflict"
+    assert error["details"] == {"reason": "bootstrap_token"}
+    # The bootstrap token keeps working.
+    assert admin_client.get("/kbs", headers=_auth()).status_code == 200
+
+
+def test_revoke_unknown_token_is_404(admin_client):
+    response = admin_client.delete("/auth/tokens/tok_missing", headers=_auth())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+def test_token_list_paginates_with_a_cursor(admin_client):
+    first = _issue_token(admin_client, name="一").json()
+    second = _issue_token(admin_client, name="二").json()
+
+    page = admin_client.get("/auth/tokens?limit=1", headers=_auth()).json()
+    assert len(page["items"]) == 1
+    assert page["items"][0]["token_id"] == second["token_id"]
+    assert page["next_cursor"]
+
+    rest = admin_client.get(
+        f"/auth/tokens?limit=1&cursor={page['next_cursor']}", headers=_auth()
+    ).json()
+    assert len(rest["items"]) == 1
+    assert rest["items"][0]["token_id"] == first["token_id"]
+    assert rest["next_cursor"] is None
+
+
+def test_scope_is_checked_before_role():
+    """An out-of-scope kb is 404 even when the role is also insufficient."""
+    identity = Identity("tok_x", "x", "reader", ("2",), False)
+
+    with pytest.raises(GroveError) as out_of_scope:
+        authorize(identity, kb_id="5", minimum_role="writer")
+    assert out_of_scope.value.code == "not_found"
+
+    with pytest.raises(GroveError) as wrong_role:
+        authorize(identity, kb_id="2", minimum_role="writer")
+    assert wrong_role.value.code == "forbidden"
+
+
+def test_scoped_reader_cannot_probe_out_of_scope_kbs(admin_client):
+    token = _issue_token(admin_client, role="reader", kb_ids=["2"]).json()["token"]
+
+    assert admin_client.get("/kbs/2", headers=_auth(token)).status_code == 200
+    out_of_scope = admin_client.get("/kbs/5", headers=_auth(token))
+    absent = admin_client.get("/kbs/9100", headers=_auth(token))
+
+    assert out_of_scope.status_code == 404
+    assert absent.status_code == 404
+    assert out_of_scope.json()["error"]["message"] == (
+        absent.json()["error"]["message"]
+    )
+
+
+def test_descriptor_reports_index_type_and_doc_count(
+    index_db: Path, tmp_path, monkeypatch
+):
+    connection = sqlite3.connect(index_db)
+    connection.execute("CREATE TABLE index__4242__source (id INTEGER PRIMARY KEY)")
+    connection.execute("INSERT INTO index__4242__source VALUES (1), (2), (3)")
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", lambda *a, **k: None
+    )
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", lambda path: None)
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        "ktem.api.descriptor._source_timestamps", lambda kb_id: (None, None)
+    )
+    settings = _offline_settings(tmp_path)
+
+    descriptor = build_descriptor(settings, _row(4242))
+
+    assert descriptor.body["schema_version"] == "2"
+    assert descriptor.body["index_type"] == "semantica"
+    assert descriptor.body["doc_count"] == 3
+    assert validate_payload("KbDescriptor", descriptor.body) == []
+
+
+def test_error_codes_cover_the_v2_additions():
+    for code, status in (
+        ("forbidden", 403),
+        ("conflict", 409),
+        ("payload_too_large", 413),
+        ("unsupported_media_type", 415),
+        ("upstream_unavailable", 503),
+    ):
+        assert HTTP_STATUS_FOR_CODE[code] == status
+        assert code in ERROR_CODES
+    assert frozenset({"kb_rebuilding", "kb_not_ready", "rate_limited"}) == (
+        RETRYABLE_CODES
+    )

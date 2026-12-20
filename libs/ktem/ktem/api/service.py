@@ -1,12 +1,13 @@
-"""The behaviour behind the seven endpoints.
+"""The behaviour behind the API endpoints.
 
-Everything that touches the knowledge base lives here, one method per endpoint,
-so the FastAPI layer is only about HTTP: parse, call, serialise. Three rules
-shape this module:
+Everything that touches a knowledge base or a managed token lives here, one
+method per endpoint, so the FastAPI layer is only about HTTP: parse, call,
+serialise. Three rules shape this module:
 
 1. **Scope before existence.** A ``kb_id`` outside the token's scope answers
    ``404``, never ``403``: a ``403`` would tell a caller that the knowledge base
-   exists.
+   exists. Scope is checked before role too (:func:`authorize`), so an
+   out-of-scope write is a ``404`` even when the role would not allow it.
 2. **No silent degradation.** A capability the service cannot honour -- vectors
    in the response, a metadata filter, reranking when the reranker is down, a
    graph leg that is not there -- is refused or omitted from the descriptor.
@@ -21,9 +22,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from datetime import datetime
+from typing import Any
 
 from . import ontology as ontology_serializer
 from .config import GroveApiSettings
@@ -39,16 +42,37 @@ from .descriptor import (
 from .errors import GroveError
 from .index_store import (
     IndexRow,
+    create_token_record,
+    delete_token_record,
+    find_token_by_hash,
+    hash_token,
     index_db_path,
     list_index_rows,
+    list_token_records,
     load_index_row,
     stored_ontology,
 )
 from .schema import validate_payload
 
-__all__ = ["KnowledgeBaseService", "Evidence", "validate_response"]
+__all__ = [
+    "KnowledgeBaseService",
+    "Evidence",
+    "Identity",
+    "BOOTSTRAP_ID",
+    "ROLE_RANK",
+    "authorize",
+    "require_role",
+    "require_unscoped_admin",
+    "validate_response",
+]
 
 logger = logging.getLogger(__name__)
+
+#: ``token_id`` of the deployment's ``GROVE_API_KEY``; not a managed token.
+BOOTSTRAP_ID = "bootstrap"
+
+#: Roles are hierarchical: reader ⊂ writer ⊂ admin.
+ROLE_RANK = {"reader": 0, "writer": 1, "admin": 2}
 
 #: Retry hint for the endpoints that depend on a storage leg.
 STORAGE_RETRY_AFTER = 30
@@ -101,28 +125,248 @@ class Evidence:
         }
 
 
+@dataclass(frozen=True)
+class Identity:
+    """The caller behind a valid bearer token.
+
+    ``kb_ids is None`` means every knowledge base in the deployment, including
+    ones created later; a tuple is the exact set the token may reach.
+    """
+
+    token_id: str
+    name: str
+    role: str
+    kb_ids: tuple[str, ...] | None
+    bootstrap: bool = False
+
+    def in_scope(self, kb_id: str) -> bool:
+        return self.kb_ids is None or kb_id in self.kb_ids
+
+    @property
+    def unscoped_admin(self) -> bool:
+        return self.role == "admin" and self.kb_ids is None
+
+    def to_whoami(self) -> dict[str, Any]:
+        return {
+            "token_id": self.token_id,
+            "name": self.name,
+            "role": self.role,
+            "kb_ids": None if self.kb_ids is None else list(self.kb_ids),
+            "bootstrap": self.bootstrap,
+        }
+
+
+def require_role(identity: Identity, minimum: str) -> None:
+    """Raise ``403 forbidden`` when the token's role is below ``minimum``."""
+    if ROLE_RANK.get(identity.role, -1) < ROLE_RANK[minimum]:
+        raise GroveError(
+            "forbidden",
+            f"this endpoint requires the {minimum} role; the token's role is "
+            f"{identity.role}",
+            details={"required_role": minimum, "role": identity.role},
+        )
+
+
+def require_unscoped_admin(identity: Identity) -> None:
+    """Raise ``403 forbidden`` unless the token is an unscoped admin."""
+    if not identity.unscoped_admin:
+        raise GroveError(
+            "forbidden",
+            "this endpoint requires an unscoped admin token "
+            "(role=admin, kb_ids=null)",
+            details={"reason": "unscoped_admin_required"},
+        )
+
+
+def authorize(
+    identity: Identity, *, kb_id: str | None = None, minimum_role: str = "reader"
+) -> None:
+    """The contract's order: scope (404) before role (403).
+
+    A scoped reader writing to a kb outside its scope must see ``404``; a
+    ``403`` would confirm that the kb exists.
+    """
+    if kb_id is not None and not identity.in_scope(kb_id):
+        raise GroveError("not_found", "knowledge base not found")
+    require_role(identity, minimum_role)
+
+
 class KnowledgeBaseService:
-    """Read-only operations over the deployment's knowledge bases."""
+    """Operations over the deployment's knowledge bases and managed tokens."""
 
     def __init__(self, settings: GroveApiSettings):
         self.settings = settings
 
+    # --- identity ---------------------------------------------------------
+
+    def bootstrap_identity(self) -> Identity:
+        """The identity of ``GROVE_API_KEY``; scoped when ``GROVE_KB_IDS`` is set."""
+        scope = tuple(self.settings.kb_scope) or None
+        return Identity(
+            token_id=BOOTSTRAP_ID,
+            name="GROVE_API_KEY",
+            role="admin",
+            kb_ids=scope,
+            bootstrap=True,
+        )
+
+    def _identity(self, identity: Identity | None) -> Identity:
+        """The given identity, or the bootstrap one for direct service calls."""
+        return identity if identity is not None else self.bootstrap_identity()
+
+    def authenticate(self, presented: str) -> Identity:
+        """Resolve a bearer token to an identity, or raise ``401 unauthorized``.
+
+        ``GROVE_API_KEY`` is compared with :func:`secrets.compare_digest`;
+        managed tokens are looked up by the SHA-256 digest of the plaintext, so
+        the plaintext itself is never stored.
+        """
+        invalid = GroveError(
+            "unauthorized",
+            "missing or invalid bearer token; send " "Authorization: Bearer <token>",
+        )
+        if not presented:
+            raise invalid
+        expected = self.settings.api_key
+        if expected and secrets.compare_digest(
+            presented.encode("utf-8"), expected.encode("utf-8")
+        ):
+            return self.bootstrap_identity()
+        record = find_token_by_hash(hash_token(presented))
+        if record is None:
+            raise invalid
+        return Identity(
+            token_id=record.token_id,
+            name=record.name,
+            role=record.role,
+            kb_ids=record.kb_ids,
+            bootstrap=False,
+        )
+
+    def whoami(self, identity: Identity) -> dict[str, Any]:
+        """``GET /auth/whoami``: the identity behind the presented token."""
+        return identity.to_whoami()
+
+    # --- managed tokens ---------------------------------------------------
+
+    def create_token(self, identity: Identity, body: dict[str, Any]) -> dict[str, Any]:
+        """``POST /auth/tokens``: issue a token; the plaintext is returned once."""
+        require_unscoped_admin(identity)
+        name = body.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise GroveError(
+                "invalid_request",
+                "name must be a non-empty string",
+                details={"field": "name"},
+            )
+        name = name.strip()
+        if len(name) > 80:
+            raise GroveError(
+                "invalid_request",
+                f"name is {len(name)} characters, the limit is 80",
+                details={"field": "name", "max_length": 80},
+            )
+        role = body.get("role")
+        if role not in ROLE_RANK:
+            raise GroveError(
+                "invalid_request",
+                f"role must be one of {list(ROLE_RANK)}, got {role!r}",
+                details={"field": "role"},
+            )
+        raw_kb_ids = body.get("kb_ids")
+        kb_ids: tuple[str, ...] | None
+        if raw_kb_ids is None:
+            kb_ids = None
+        else:
+            if not isinstance(raw_kb_ids, list) or not raw_kb_ids:
+                raise GroveError(
+                    "invalid_request",
+                    "kb_ids must be a non-empty array of existing knowledge-base "
+                    "ids, or null",
+                    details={"field": "kb_ids"},
+                )
+            missing = [kb_id for kb_id in raw_kb_ids if load_index_row(kb_id) is None]
+            if missing:
+                raise GroveError(
+                    "invalid_request",
+                    f"kb_ids contains unknown knowledge bases: {missing}",
+                    details={"field": "kb_ids", "missing": missing},
+                )
+            kb_ids = tuple(raw_kb_ids)
+        token_id = f"tok_{secrets.token_hex(8)}"
+        plaintext = f"grv_{secrets.token_urlsafe(32)}"
+        created_at = _now_iso()
+        create_token_record(
+            token_id=token_id,
+            name=name,
+            role=role,
+            kb_ids=kb_ids,
+            token_hash=hash_token(plaintext),
+            created_at=created_at,
+        )
+        return {
+            "token_id": token_id,
+            "name": name,
+            "role": role,
+            "kb_ids": None if kb_ids is None else list(kb_ids),
+            "created_at": created_at,
+            "token": plaintext,
+        }
+
+    def list_tokens(
+        self, identity: Identity, limit: int, cursor: str | None
+    ) -> dict[str, Any]:
+        """``GET /auth/tokens``: managed token metadata, newest first."""
+        require_unscoped_admin(identity)
+        offset = _decode_cursor(cursor)
+        records = list_token_records()
+        window = records[offset : offset + limit]
+        next_offset = offset + len(window)
+        next_cursor = (
+            _encode_cursor(next_offset) if next_offset < len(records) else None
+        )
+        return {
+            "items": [
+                {
+                    "token_id": record.token_id,
+                    "name": record.name,
+                    "role": record.role,
+                    "kb_ids": (None if record.kb_ids is None else list(record.kb_ids)),
+                    "created_at": record.created_at,
+                }
+                for record in window
+            ],
+            "next_cursor": next_cursor,
+        }
+
+    def revoke_token(self, identity: Identity, token_id: str) -> None:
+        """``DELETE /auth/tokens/{token_id}``: delete the row; next call is 401."""
+        require_unscoped_admin(identity)
+        if token_id == BOOTSTRAP_ID:
+            raise GroveError(
+                "conflict",
+                "the bootstrap token (GROVE_API_KEY) cannot be revoked through "
+                "the API; rotate it by changing the environment and restarting",
+                details={"reason": "bootstrap_token"},
+            )
+        if not delete_token_record(token_id):
+            raise GroveError("not_found", "token not found")
+
     # --- scope and lookup -------------------------------------------------
 
-    def scoped_ids(self) -> list[str]:
+    def scoped_ids(self, identity: Identity | None = None) -> list[str]:
         """kb ids this token may see, in index order."""
+        ident = self._identity(identity)
         rows = list_index_rows()
-        if not self.settings.kb_scope:
+        if ident.kb_ids is None:
             return [row.kb_id for row in rows]
-        allowed = set(self.settings.kb_scope)
+        allowed = set(ident.kb_ids)
         return [row.kb_id for row in rows if row.kb_id in allowed]
 
-    def in_scope(self, kb_id: str) -> bool:
-        if not self.settings.kb_scope:
-            return True
-        return kb_id in set(self.settings.kb_scope)
+    def in_scope(self, kb_id: str, identity: Identity | None = None) -> bool:
+        return self._identity(identity).in_scope(kb_id)
 
-    def require_row(self, kb_id: str) -> IndexRow:
+    def require_row(self, kb_id: str, identity: Identity | None = None) -> IndexRow:
         """The index row for ``kb_id``, or the contract's 404.
 
         Out-of-scope and non-existent answer with the *same* code and the same
@@ -132,7 +376,7 @@ class KnowledgeBaseService:
         contract's 404-instead-of-403 rule exists to prevent. Operators diagnose
         from the ``request_id`` (logged with the real kb_id), not from the body.
         """
-        if not self.in_scope(kb_id):
+        if not self.in_scope(kb_id, identity):
             logger.info("kb_id %r is outside this token's scope", kb_id)
             raise GroveError("not_found", "knowledge base not found")
         row = load_index_row(kb_id)
@@ -140,13 +384,17 @@ class KnowledgeBaseService:
             raise GroveError("not_found", "knowledge base not found")
         return row
 
-    def descriptor(self, kb_id: str) -> Descriptor:
-        return build_descriptor(self.settings, self.require_row(kb_id))
+    def descriptor(self, kb_id: str, identity: Identity | None = None) -> Descriptor:
+        return build_descriptor(self.settings, self.require_row(kb_id, identity))
 
     # --- GET /kbs ---------------------------------------------------------
 
     def list_kbs(
-        self, limit: int, cursor: Optional[str], state: Optional[str]
+        self,
+        limit: int,
+        cursor: str | None,
+        state: str | None,
+        identity: Identity | None = None,
     ) -> dict[str, Any]:
         """A page of summaries, in this token's scope.
 
@@ -157,9 +405,9 @@ class KnowledgeBaseService:
         """
         offset = _decode_cursor(cursor)
         summaries: list[dict[str, Any]] = []
-        for kb_id in self.scoped_ids():
+        for kb_id in self.scoped_ids(identity):
             try:
-                summary = summarize(self.descriptor(kb_id))
+                summary = summarize(self.descriptor(kb_id, identity))
             except GroveError as exc:
                 if exc.code == "not_found":
                     continue
@@ -181,9 +429,11 @@ class KnowledgeBaseService:
 
     # --- POST /kbs/{kb_id}/search ----------------------------------------
 
-    def search(self, kb_id: str, request: dict[str, Any]) -> dict[str, Any]:
+    def search(
+        self, kb_id: str, request: dict[str, Any], identity: Identity | None = None
+    ) -> dict[str, Any]:
         started = time.perf_counter()
-        descriptor = self.descriptor(kb_id)
+        descriptor = self.descriptor(kb_id, identity)
         options = self._retrieval_options(descriptor, request)
         retrieval_gate(descriptor, self.settings)
         evidence = self._retrieve(descriptor, options)
@@ -210,9 +460,11 @@ class KnowledgeBaseService:
 
     # --- POST /kbs/{kb_id}/chat -------------------------------------------
 
-    def chat(self, kb_id: str, request: dict[str, Any]) -> dict[str, Any]:
+    def chat(
+        self, kb_id: str, request: dict[str, Any], identity: Identity | None = None
+    ) -> dict[str, Any]:
         started = time.perf_counter()
-        descriptor = self.descriptor(kb_id)
+        descriptor = self.descriptor(kb_id, identity)
         options = self._retrieval_options(descriptor, request)
         answer_options = _answer_options(request.get("answer"))
         include_context = bool(request.get("include_context", False))
@@ -264,7 +516,13 @@ class KnowledgeBaseService:
 
     # --- ontology ---------------------------------------------------------
 
-    def ontology_versions(self, kb_id: str, limit: int, cursor: str | None) -> dict:
+    def ontology_versions(
+        self,
+        kb_id: str,
+        limit: int,
+        cursor: str | None,
+        identity: Identity | None = None,
+    ) -> dict:
         """The stored ontology as a one-item version list.
 
         There is no version history table: a version id is a digest of the
@@ -272,7 +530,7 @@ class KnowledgeBaseService:
         Reporting one item is the honest answer; inventing archived versions
         would be a lie about reproducibility.
         """
-        descriptor = self.descriptor(kb_id)
+        descriptor = self.descriptor(kb_id, identity)
         document = stored_ontology(descriptor.index.config)
         if document is None:
             raise GroveError("not_found", f"knowledge base {kb_id!r} has no ontology")
@@ -296,14 +554,20 @@ class KnowledgeBaseService:
             "next_cursor": None,
         }
 
-    def ontology_version(self, kb_id: str, version_id: str, format_name: str) -> tuple:
+    def ontology_version(
+        self,
+        kb_id: str,
+        version_id: str,
+        format_name: str,
+        identity: Identity | None = None,
+    ) -> tuple:
         """One ontology version in ``format_name``; returns ``(media_type, body)``.
 
         ``version_id`` is content-addressed, so an unknown id means the
         definition changed since the caller cached it -- a 404, not a fallback to
         the current version.
         """
-        descriptor = self.descriptor(kb_id)
+        descriptor = self.descriptor(kb_id, identity)
         document = stored_ontology(descriptor.index.config)
         if document is None:
             raise GroveError("not_found", f"knowledge base {kb_id!r} has no ontology")
@@ -335,7 +599,7 @@ class KnowledgeBaseService:
         media_type, rendered = ontology_serializer.serialize(normalized, format_name)
         return media_type, rendered.encode("utf-8")
 
-    def ontology_etag(self, kb_id: str) -> str:
+    def ontology_etag(self, kb_id: str, identity: Identity | None = None) -> str:
         """ETag for one ontology document.
 
         Goes through ``descriptor()`` rather than reading the row directly: the
@@ -344,7 +608,7 @@ class KnowledgeBaseService:
         in sync, and it bypassed the injected service in tests -- returning 404
         for a knowledge base the test had just listed.
         """
-        descriptor = self.descriptor(kb_id)
+        descriptor = self.descriptor(kb_id, identity)
         document = stored_ontology(descriptor.index.config)
         if document is None:
             raise GroveError("not_found", f"knowledge base {kb_id!r} has no ontology")
@@ -622,7 +886,7 @@ class KnowledgeBaseService:
             connection.close()
         return [str(row[0]) for row in rows if row[0]]
 
-    def _reranked_by(self, descriptor: Descriptor) -> Optional[str]:
+    def _reranked_by(self, descriptor: Descriptor) -> str | None:
         rerank = descriptor.body["retrieval"]["rerank"]
         if not rerank.get("enabled"):
             return None
@@ -632,7 +896,7 @@ class KnowledgeBaseService:
         self,
         descriptor: Descriptor,
         options: dict[str, Any],
-        reranked_by: Optional[str],
+        reranked_by: str | None,
     ) -> bool:
         """Whether a non-essential component was skipped for this response."""
         if options["rerank"] and reranked_by is None:
@@ -700,6 +964,15 @@ class KnowledgeBaseService:
 
 
 # --- helpers --------------------------------------------------------------
+
+
+def _now_iso() -> str:
+    """Current time as an ISO-8601 timestamp with offset (``date-time``).
+
+    Microsecond precision keeps ``GET /auth/tokens`` (newest first) ordered even
+    when two tokens are issued within the same second.
+    """
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
 
 
 def _elapsed_ms(started: float) -> int:
@@ -770,7 +1043,7 @@ def _encode_cursor(offset: int) -> str:
     ).decode("ascii")
 
 
-def _decode_cursor(cursor: Optional[str]) -> int:
+def _decode_cursor(cursor: str | None) -> int:
     """Offset from an opaque cursor; a malformed cursor is an invalid request."""
     if not cursor:
         return 0

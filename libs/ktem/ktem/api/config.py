@@ -23,6 +23,7 @@ __all__ = [
     "LOCAL_EMBEDDING_DIM",
     "LOCAL_EMBEDDING_MODEL",
     "MIN_API_KEY_LENGTH",
+    "DEFAULT_MAX_UPLOAD_BYTES",
     "VECTOR_BACKENDS",
     "WIRED_BACKENDS",
     "GroveApiSettings",
@@ -44,6 +45,10 @@ LOCAL_EMBEDDING_DIM = 512
 #: Shortest accepted bearer token. A shorter one is trivially guessable, and a
 #: service that looks authenticated is worse than one that refuses to start.
 MIN_API_KEY_LENGTH = 16
+
+#: Largest document upload accepted (``GROVE_MAX_UPLOAD_BYTES``): 50 MiB.
+#: Enforced before anything is written to disk, with ``413 payload_too_large``.
+DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 #: Deployment-wide vector backend whitelist (``GROVE_VECTOR_BACKEND``), sorted.
 #: Same list as semantica's ``VectorStore.SUPPORTED_BACKENDS``; repeated here for
@@ -167,6 +172,8 @@ class GroveApiSettings:
     #: Validate every response against the spec's field tables; mismatches are
     #: logged (never turned into a 5xx), so drift is visible in the log.
     validate_responses: bool = True
+    #: Largest document upload accepted, in bytes (``GROVE_MAX_UPLOAD_BYTES``).
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
 
     @classmethod
     def from_env(cls) -> "GroveApiSettings":
@@ -217,6 +224,9 @@ class GroveApiSettings:
             api_host=_env("GROVE_API_HOST", "127.0.0.1"),
             api_port=_env_int("GROVE_API_PORT", 8081),
             validate_responses=_env_bool("GROVE_VALIDATE_RESPONSES", True),
+            max_upload_bytes=_env_int(
+                "GROVE_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES
+            ),
         )
 
     # --- derived facts ----------------------------------------------------
@@ -297,6 +307,11 @@ class GroveApiSettings:
             )
         if self.embedding_provider == "api" and not self.embedding_model:
             found.append("KH_GROVE_EMBEDDING_MODEL is empty but the provider is 'api'")
+        if self.max_upload_bytes <= 0:
+            found.append(
+                "GROVE_MAX_UPLOAD_BYTES must be a positive number of bytes, "
+                f"got {self.max_upload_bytes}"
+            )
         return found
 
     def validate_for_serve(self) -> None:

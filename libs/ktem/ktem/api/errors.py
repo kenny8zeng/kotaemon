@@ -1,9 +1,9 @@
 """The single error envelope of the Grove API contract.
 
 Every non-2xx response is ``{"error": {...}}`` with a stable machine-readable
-``code``. :data:`ERROR_CODES` is the spec's enum and the nine codes are the only
-values :func:`error_response` accepts, so a handler cannot invent a code the
-client's ``switch`` does not know.
+``code``. :data:`ERROR_CODES` is the spec's enum and those thirteen codes are
+the only values :func:`error_response` accepts, so a handler cannot invent a
+code the client's ``switch`` does not know.
 
 ``HTTP_STATUS_FOR_CODE`` is the status each code is documented with; the
 ``Retry-After`` header and ``retry_after_seconds`` field are filled only for the
@@ -33,11 +33,15 @@ __all__ = [
 ERROR_CODES = (
     "invalid_request",
     "unauthorized",
+    "forbidden",
     "not_found",
+    "conflict",
+    "kb_version_stale",
+    "payload_too_large",
+    "unsupported_media_type",
+    "rate_limited",
     "kb_rebuilding",
     "kb_not_ready",
-    "kb_version_stale",
-    "rate_limited",
     "upstream_unavailable",
     "internal",
 )
@@ -47,11 +51,15 @@ ERROR_CODES = (
 HTTP_STATUS_FOR_CODE = {
     "invalid_request": 400,
     "unauthorized": 401,
+    "forbidden": 403,
     "not_found": 404,
+    "conflict": 409,
+    "kb_version_stale": 409,
+    "payload_too_large": 413,
+    "unsupported_media_type": 415,
+    "rate_limited": 429,
     "kb_rebuilding": 503,
     "kb_not_ready": 503,
-    "kb_version_stale": 409,
-    "rate_limited": 429,
     "upstream_unavailable": 503,
     "internal": 500,
 }

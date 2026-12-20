@@ -53,15 +53,19 @@ _TYPE_ALIASES = {
 _HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 
 #: Operations the service in ``libs/ktem/ktem/api/server.py`` serves today. This
-#: is the v1 read-only surface plus the two public contract/docs routes (served
-#: in v1 with ``include_in_schema=False``); the v2 write/auth/files/ontology
-#: surface is declared in the spec and listed as pending implementation until it
-#: lands.
+#: is the v1 read-only surface, the two public contract/docs routes (served with
+#: ``include_in_schema=False``), and the v2 auth/token surface; the remaining v2
+#: write endpoints are declared in the spec and listed as pending implementation
+#: until they land.
 IMPLEMENTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
     {
         ("get", "/health"),
         ("get", "/openapi.json"),
         ("get", "/docs"),
+        ("get", "/auth/whoami"),
+        ("post", "/auth/tokens"),
+        ("get", "/auth/tokens"),
+        ("delete", "/auth/tokens/{token_id}"),
         ("get", "/kbs"),
         ("get", "/kbs/{kb_id}"),
         ("post", "/kbs/{kb_id}/search"),

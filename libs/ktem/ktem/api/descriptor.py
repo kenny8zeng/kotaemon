@@ -51,6 +51,7 @@ from .index_store import (
     GRAPH_SCHEMA_VERSION,
     IndexRow,
     VectorLegFacts,
+    doc_count,
     faiss_store_facts,
     graph_facts,
     graph_name_for,
@@ -75,7 +76,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 #: ``KbDescriptor.schema_version``: bumped only for additive descriptor changes.
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 DEFAULT_TOP_K = 5
 MAX_TOP_K = 50
@@ -331,6 +332,11 @@ def _embedding_block(settings: GroveApiSettings, row: IndexRow) -> dict[str, Any
     }
 
 
+def _index_type(row: IndexRow) -> str:
+    """``KbDescriptor.index_type``: ``semantica`` or ``collection``."""
+    return "semantica" if row.is_semantica else "collection"
+
+
 # --- state ----------------------------------------------------------------
 
 
@@ -553,6 +559,8 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
         "updated_at": updated_at,
         "state": state.state,
         "state_reason": state.reason,
+        "index_type": _index_type(row),
+        "doc_count": doc_count(row.kb_id),
         "embedding": _embedding_block(settings, row),
         "vectors": (
             None
@@ -639,6 +647,8 @@ _DESCRIPTOR_FIELD_ORDER = (
     "etag",
     "state",
     "state_reason",
+    "index_type",
+    "doc_count",
     "embedding",
     "vectors",
     "graph",

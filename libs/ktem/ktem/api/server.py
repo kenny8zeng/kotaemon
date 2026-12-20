@@ -1,4 +1,4 @@
-"""The seven endpoints of the Grove contract, as a standalone ASGI app.
+"""The endpoints of the Grove contract, as a standalone ASGI app.
 
 Why a separate app instead of routes on the Gradio app (``sso_app.py``): the API
 is a machine-to-machine surface with its own authentication, its own error shape
@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import logging
 import os
-import secrets
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -27,7 +27,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from .config import GroveApiSettings, GroveConfigError
 from .errors import GroveError, error_response, new_request_id
 from .schema import validate_payload
-from .service import KnowledgeBaseService, validate_response
+from .service import (
+    Identity,
+    KnowledgeBaseService,
+    authorize,
+    require_role,
+    require_unscoped_admin,
+    validate_response,
+)
 
 __all__ = ["create_app"]
 
@@ -88,9 +95,9 @@ def _invalid_request(problems: list, label: str) -> GroveError:
 
 
 def create_app(
-    settings: Optional[GroveApiSettings] = None,
-    service: Optional[KnowledgeBaseService] = None,
-    validate_responses: Optional[bool] = None,
+    settings: GroveApiSettings | None = None,
+    service: KnowledgeBaseService | None = None,
+    validate_responses: bool | None = None,
 ) -> FastAPI:
     """Build the API app for one deployment.
 
@@ -116,14 +123,6 @@ def create_app(
     app.state.settings = settings
     app.state.service = service
 
-    def authorised(authorization: Optional[str]) -> bool:
-        # Compared with compare_digest so a wrong token cannot be narrowed down
-        # by timing.
-        if not authorization or not authorization.lower().startswith("bearer "):
-            return False
-        presented = authorization.split(" ", 1)[1].strip()
-        return secrets.compare_digest(presented, settings.api_key)
-
     def respond(schema_name: str, payload: dict[str, Any], label: str) -> JSONResponse:
         """Serialise one response body, validated against the contract."""
         if check_responses:
@@ -135,22 +134,18 @@ def create_app(
         """Bearer authentication, plus the contract's single error shape.
 
         Every error leaving this app -- including an unhandled one -- is an
-        ``ErrorEnvelope``, so a caller never has to parse two shapes.
+        ``ErrorEnvelope``, so a caller never has to parse two shapes. The
+        presented token is resolved to an :class:`Identity` once per request
+        and stored on ``request.state``; route handlers check scope and role
+        against it in the contract's order.
         """
         request_id = new_request_id()
         request.state.request_id = request_id
-        if request.url.path not in PUBLIC_PATHS and not authorised(
-            request.headers.get("authorization")
-        ):
-            return _error_from(
-                GroveError(
-                    "unauthorized",
-                    "missing or invalid bearer token; send "
-                    "Authorization: Bearer <token>",
-                ),
-                request_id,
-            )
         try:
+            if request.url.path not in PUBLIC_PATHS:
+                request.state.identity = service.authenticate(
+                    _bearer_token(request.headers.get("authorization"))
+                )
             response = await call_next(request)
         except GroveError as exc:
             return _error_from(exc, request_id)
@@ -182,19 +177,27 @@ def create_app(
 
     @app.get("/kbs")
     def list_knowledge_bases(
+        request: Request,
         limit: int = Query(default=50, ge=1, le=200),
-        cursor: Optional[str] = Query(default=None),
-        state: Optional[str] = Query(default=None),
+        cursor: str | None = Query(default=None),
+        state: str | None = Query(default=None),
     ) -> JSONResponse:
-        body = service.list_kbs(limit=limit, cursor=cursor, state=state)
+        identity = _identity(request)
+        require_role(identity, "reader")
+        body = service.list_kbs(
+            limit=limit, cursor=cursor, state=state, identity=identity
+        )
         return respond("KbList", body, "GET /kbs")
 
     @app.get("/kbs/{kb_id}")
     def get_knowledge_base(
         kb_id: str,
-        if_none_match: Optional[str] = Header(default=None),
+        request: Request,
+        if_none_match: str | None = Header(default=None),
     ) -> Response:
-        descriptor = service.descriptor(kb_id)
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="reader")
+        descriptor = service.descriptor(kb_id, identity=identity)
         headers = {
             "ETag": descriptor.etag,
             "Cache-Control": DESCRIPTOR_CACHE_CONTROL,
@@ -208,25 +211,34 @@ def create_app(
 
     @app.post("/kbs/{kb_id}/search")
     async def search_knowledge_base(kb_id: str, request: Request) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="reader")
         body = await _json_body(request)
         _require_schema("SearchRequest", body, "search request")
-        payload = service.search(kb_id, body)
+        payload = service.search(kb_id, body, identity=identity)
         return respond("SearchResponse", payload, f"POST /kbs/{kb_id}/search")
 
     @app.post("/kbs/{kb_id}/chat")
     async def chat_with_knowledge_base(kb_id: str, request: Request) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="reader")
         body = await _json_body(request)
         _require_schema("ChatRequest", body, "chat request")
-        payload = service.chat(kb_id, body)
+        payload = service.chat(kb_id, body, identity=identity)
         return respond("ChatResponse", payload, f"POST /kbs/{kb_id}/chat")
 
     @app.get("/kbs/{kb_id}/ontology/versions")
     def list_ontology_versions(
         kb_id: str,
+        request: Request,
         limit: int = Query(default=50, ge=1, le=200),
-        cursor: Optional[str] = Query(default=None),
+        cursor: str | None = Query(default=None),
     ) -> JSONResponse:
-        body = service.ontology_versions(kb_id, limit=limit, cursor=cursor)
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="reader")
+        body = service.ontology_versions(
+            kb_id, limit=limit, cursor=cursor, identity=identity
+        )
         return respond(
             "OntologyVersionList", body, f"GET /kbs/{kb_id}/ontology/versions"
         )
@@ -235,17 +247,59 @@ def create_app(
     def get_ontology_version(
         kb_id: str,
         version_id: str,
+        request: Request,
         format: str = "turtle",
     ) -> Response:
-        media_type, body = service.ontology_version(kb_id, version_id, format)
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="reader")
+        media_type, body = service.ontology_version(
+            kb_id, version_id, format, identity=identity
+        )
         return Response(
             content=body,
             media_type=media_type,
             headers={
-                "ETag": service.ontology_etag(kb_id),
+                "ETag": service.ontology_etag(kb_id, identity=identity),
                 "Cache-Control": DESCRIPTOR_CACHE_CONTROL,
             },
         )
+
+    # --- auth -----------------------------------------------------------
+
+    @app.get("/auth/whoami")
+    def get_whoami(request: Request) -> JSONResponse:
+        identity = _identity(request)
+        require_role(identity, "reader")
+        return respond("WhoAmI", service.whoami(identity), "GET /auth/whoami")
+
+    @app.post("/auth/tokens")
+    async def create_token(request: Request) -> JSONResponse:
+        identity = _identity(request)
+        require_unscoped_admin(identity)
+        body = await _json_body(request)
+        _require_schema("CreateTokenRequest", body, "create token request")
+        payload = service.create_token(identity, body)
+        response = respond("TokenIssued", payload, "POST /auth/tokens")
+        response.status_code = 201
+        return response
+
+    @app.get("/auth/tokens")
+    def list_tokens(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        cursor: str | None = Query(default=None),
+    ) -> JSONResponse:
+        identity = _identity(request)
+        require_unscoped_admin(identity)
+        body = service.list_tokens(identity, limit=limit, cursor=cursor)
+        return respond("TokenList", body, "GET /auth/tokens")
+
+    @app.delete("/auth/tokens/{token_id}")
+    def revoke_token(token_id: str, request: Request) -> Response:
+        identity = _identity(request)
+        require_unscoped_admin(identity)
+        service.revoke_token(identity, token_id)
+        return Response(status_code=204)
 
     @app.get("/openapi.json", include_in_schema=False)
     def get_contract() -> Response:
@@ -300,6 +354,27 @@ def create_app(
     return app
 
 
+def _bearer_token(authorization: str | None) -> str:
+    """The presented token from ``Authorization: Bearer ...``, or 401."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise GroveError(
+            "unauthorized",
+            "missing or invalid bearer token; send " "Authorization: Bearer <token>",
+        )
+    return authorization.split(" ", 1)[1].strip()
+
+
+def _identity(request: Request) -> Identity:
+    """The authenticated identity stored by the middleware."""
+    identity = getattr(request.state, "identity", None)
+    if not isinstance(identity, Identity):
+        raise GroveError(
+            "unauthorized",
+            "missing or invalid bearer token; send " "Authorization: Bearer <token>",
+        )
+    return identity
+
+
 async def _json_body(request: Request) -> dict[str, Any]:
     """The request body as a JSON object, with the contract's 400 on failure."""
     raw = await request.body()
@@ -346,7 +421,7 @@ def _unweak(validator: str) -> str:
     return validator[2:] if validator.startswith("W/") else validator
 
 
-def run(settings: Optional[GroveApiSettings] = None) -> int:
+def run(settings: GroveApiSettings | None = None) -> int:
     """Validate the deployment and serve until interrupted (``python -m``)."""
     import uvicorn
 
