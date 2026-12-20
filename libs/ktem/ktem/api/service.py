@@ -40,6 +40,7 @@ from .descriptor import (
     MAX_TOP_K,
     Descriptor,
     build_descriptor,
+    file_write_gate,
     ontology_write_gate,
     retrieval_gate,
     summarize,
@@ -592,7 +593,7 @@ class KnowledgeBaseService:
         ident = self._identity(identity)
         authorize(ident, kb_id=kb_id, minimum_role="writer")
         descriptor = self.descriptor(kb_id, ident)
-        retrieval_gate(descriptor, self.settings)
+        file_write_gate(descriptor, self.settings)
         return descriptor
 
     def upload_file(

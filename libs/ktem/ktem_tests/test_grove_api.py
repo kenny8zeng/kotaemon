@@ -3165,7 +3165,9 @@ def test_upload_unsupported_media_type_is_415_before_storage(file_env, kb_store_
     assert _grove_file_rows(kb_store_db) == []
 
 
-def test_upload_state_gates_answer_503_and_404(file_env, kb_store_db, monkeypatch):
+def test_upload_state_gates_answer_503_404_and_accept_an_empty_kb(
+    file_env, kb_store_db, monkeypatch
+):
     _insert_kb_row(kb_store_db, "10", {"grove_provisioning": True})
     _insert_kb_row(kb_store_db, "11", {"grove_rebuilding": True})
     _insert_kb_row(kb_store_db, "12", {"grove_deleting": True})
@@ -3186,12 +3188,63 @@ def test_upload_state_gates_answer_503_and_404(file_env, kb_store_db, monkeypatc
     assert deleting.status_code == 404
     assert deleting.json()["error"]["code"] == "not_found"
 
-    # Recently-created empty kb: provisioning is cleared, but no vector leg ->
-    # degraded and the write gate answers kb_not_ready.
+    # Recently-created empty kb: provisioning is cleared, no vector leg yet ->
+    # degraded. That is the state the first upload arrives in, so file writes
+    # are accepted; search/chat still refuse until vectors exist.
     monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", lambda path: None)
     no_vectors = client.post("/kbs/13/files", headers=_auth(), files=_upload_files())
-    assert no_vectors.status_code == 503
-    assert no_vectors.json()["error"]["code"] == "kb_not_ready"
+    assert no_vectors.status_code == 202
+    assert no_vectors.json()["status"] == "pending"
+    assert no_vectors.json()["chunk_count"] == 0
+    unknown_delete = client.delete("/kbs/13/files/does-not-exist", headers=_auth())
+    assert unknown_delete.status_code == 404
+    assert unknown_delete.json()["error"]["code"] == "not_found"
+    blocked_search = client.post("/kbs/13/search", headers=_auth(), json={"query": "x"})
+    assert blocked_search.status_code == 503
+    assert blocked_search.json()["error"]["code"] == "kb_not_ready"
+
+
+def test_upload_to_fresh_empty_kb_then_indexing_reaches_ready(
+    file_env, kb_store_db, monkeypatch
+):
+    from ktem.api.index_store import VectorLegFacts
+
+    _insert_kb_row(kb_store_db, "2")
+    client, service, runner, _ = file_env()
+    facts: dict[str, Any] = {"value": None}
+    monkeypatch.setattr(
+        "ktem.api.descriptor.faiss_store_facts", lambda path: facts["value"]
+    )
+
+    before = client.get("/kbs/2", headers=_auth()).json()
+    assert before["state"] == "degraded"
+    assert before["vectors"] is None
+
+    response = client.post("/kbs/2/files", headers=_auth(), files=_upload_files())
+    assert response.status_code == 202
+    accepted = response.json()
+    assert accepted["status"] == "pending"
+    assert accepted["chunk_count"] == 0
+
+    runner.index_result = 3
+    facts["value"] = VectorLegFacts(
+        backend="faiss",
+        endpoint=None,
+        collection="kh_index_2",
+        dimension=512,
+        distance="cosine",
+        point_count=3,
+        graph_name="kh_index_2",
+    )
+    assert service.worker.run_once() == 1
+
+    indexed = client.get(f"/kbs/2/files/{accepted['file_id']}", headers=_auth()).json()
+    assert indexed["status"] == "ready"
+    assert indexed["chunk_count"] == 3
+    after = client.get("/kbs/2", headers=_auth()).json()
+    assert after["state"] == "ready"
+    assert after["vectors"]["point_count"] == 3
+    assert after["doc_count"] == 1
 
 
 def test_upload_migration_pending_is_kb_not_ready(file_env, kb_store_db, monkeypatch):

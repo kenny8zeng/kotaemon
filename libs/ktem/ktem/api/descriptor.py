@@ -427,15 +427,13 @@ def _int_or(value: Any, default: int) -> int:
         return default
 
 
-def retrieval_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
-    """Raise the contract's 503 when this knowledge base cannot answer now.
+def _lifecycle_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
+    """Refuse data-plane work while the kb's lifecycle forbids it.
 
-    The three codes are answered from state, never defaulted:
-    ``kb_rebuilding`` while a rebuild is flagged, ``kb_not_ready`` when there are
-    no vectors at all *or* the stored vectors belong to another embedding model
-    (serving them would return noise, which the contract would rather fail on).
-    A ``deleting`` knowledge base is gone from the data plane (``404``); a
-    ``provisioning`` one is temporarily not ready yet (``503 kb_not_ready``).
+    Shared by retrieval and file writes: ``deleting`` is gone from the data
+    plane (``404``), ``provisioning`` and ``migration_pending`` ask the caller
+    to return later (``503 kb_not_ready``) and ``rebuilding`` does the same with
+    its own code (``503 kb_rebuilding``).
     """
     if descriptor.state == "deleting":
         raise GroveError("not_found", "knowledge base not found")
@@ -466,12 +464,38 @@ def retrieval_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
             or "stored vectors were built by another embedding model",
             retry_after_seconds=DEFAULT_REBUILDING_RETRY_AFTER,
         )
+
+
+def retrieval_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
+    """Raise the contract's 503 when this knowledge base cannot answer now.
+
+    The three codes are answered from state, never defaulted:
+    ``kb_rebuilding`` while a rebuild is flagged, ``kb_not_ready`` when there are
+    no vectors at all *or* the stored vectors belong to another embedding model
+    (serving them would return noise, which the contract would rather fail on).
+    A ``deleting`` knowledge base is gone from the data plane (``404``); a
+    ``provisioning`` one is temporarily not ready yet (``503 kb_not_ready``).
+    """
+    _lifecycle_gate(descriptor, settings)
     if descriptor.vectors is None or descriptor.vectors.point_count == 0:
         raise GroveError(
             "kb_not_ready",
             "knowledge base holds no vectors yet",
             retry_after_seconds=DEFAULT_NOT_READY_RETRY_AFTER,
         )
+
+
+def file_write_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
+    """Gate file uploads/deletes on lifecycle, but not on existing vectors.
+
+    A freshly provisioned knowledge base has no vector leg yet (``degraded``
+    with ``vectors: null``); that is exactly the state the first upload arrives
+    in, so refusing it would leave a new kb permanently empty. Retrieval keeps
+    the ``point_count > 0`` requirement via :func:`retrieval_gate`; uploads and
+    deletes only reject ``deleting``, ``provisioning``, ``rebuilding`` and
+    ``migration_pending``.
+    """
+    _lifecycle_gate(descriptor, settings)
 
 
 def ontology_write_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:

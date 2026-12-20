@@ -89,14 +89,14 @@ v2 把 v1 的「7 个只读端点」扩成「读 + 写 + token 管理」的完�
 
 枚举：`provisioning` / `ready` / `rebuilding` / `migration_pending` / `degraded` / `deleting`（v1 的 4 个 + 2 个新增）。
 
-| state               | 含义                                                            | 检索/问答                                                  | 文件写入（上传/删除）、本体写 | PATCH | DELETE      | GET 描述对象    |
-| ------------------- | --------------------------------------------------------------- | ---------------------------------------------------------- | ----------------------------- | ----- | ----------- | --------------- |
-| `provisioning`      | 已创建，正在分配存储/建索引行；`vectors` 可为 `null`            | `503 kb_not_ready`                                         | `503 kb_not_ready`            | 允许  | 202         | 200             |
-| `ready`             | 可用                                                            | 正常                                                       | 正常                          | 允许  | 202         | 200             |
-| `rebuilding`        | 正在重建；坐标有效、内容在变                                    | `503 kb_rebuilding`                                        | `503 kb_rebuilding`           | 允许  | 202         | 200             |
-| `migration_pending` | 盘上向量出自旧 embedding 模型，**坐标已失效**                   | `503 kb_not_ready`                                         | `503 kb_not_ready`            | 允许  | 202         | 200             |
-| `degraded`          | 某腿不可用，或 provisioning 只完成了一部分（看 `state_reason`） | 有向量时正常（`degraded:true`），无向量 `503 kb_not_ready` | `503 kb_not_ready`            | 允许  | 202         | 200             |
-| `deleting`          | 已接受删除，后台拆除中                                          | `404 not_found`                                            | `404 not_found`               | `404` | 202（幂等） | 200（直到 404） |
+| state               | 含义                                                            | 检索/问答                                                  | 文件写入（上传/删除）、本体写                                              | PATCH | DELETE      | GET 描述对象    |
+| ------------------- | --------------------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------- | ----- | ----------- | --------------- |
+| `provisioning`      | 已创建，正在分配存储/建索引行；`vectors` 可为 `null`            | `503 kb_not_ready`                                         | `503 kb_not_ready`                                                         | 允许  | 202         | 200             |
+| `ready`             | 可用                                                            | 正常                                                       | 正常                                                                       | 允许  | 202         | 200             |
+| `rebuilding`        | 正在重建；坐标有效、内容在变                                    | `503 kb_rebuilding`                                        | `503 kb_rebuilding`                                                        | 允许  | 202         | 200             |
+| `migration_pending` | 盘上向量出自旧 embedding 模型，**坐标已失效**                   | `503 kb_not_ready`                                         | `503 kb_not_ready`                                                         | 允许  | 202         | 200             |
+| `degraded`          | 某腿不可用，或 provisioning 只完成了一部分（看 `state_reason`） | 有向量时正常（`degraded:true`），无向量 `503 kb_not_ready` | 文件写入允许（空库=待上传第一篇，有向量时正常）；本体写 `503 kb_not_ready` | 允许  | 202         | 200             |
+| `deleting`          | 已接受删除，后台拆除中                                          | `404 not_found`                                            | `404 not_found`                                                            | `404` | 202（幂等） | 200（直到 404） |
 
 转移：
 
@@ -109,6 +109,7 @@ ready / rebuilding / degraded → migration_pending → rebuilding → ready
 
 - **命名理由**：`provisioning`/`deleting` 与既有 `rebuilding`/`migration_pending` 同为进行时/挂起态；`degraded` 继续承担「部分可用 / 部分失败」的归宿，不引入额外的 `failed` 终态（失败原因放 `state_reason`，排障靠日志与 `request_id`）。
 - 状态计算优先级（实现建议）：`deleting` > `provisioning` > `rebuilding` > `migration_pending` > `degraded` > `ready`。
+- **空库首篇上传**：新建知识库完成 provisioning 后尚无向量腿（`state: degraded`、`vectors: null`）。文件写入门按「`state=degraded` 且无向量」放行 `POST/DELETE .../files`，否则新库永远无法灌入第一篇文档；`provisioning`/`rebuilding`/`migration_pending`/`deleting` 仍按上表拦截。检索/问答仍要求 `vectors.point_count > 0`（空库 `503 kb_not_ready`），本体写仍仅 `ready` 允许。
 - `deleting` 的非对称是**有意**的：控制面读（`GET /kbs/{kb_id}`、`GET /kbs`、本体读）仍能看到 `state: deleting`，数据面（检索/文件）与写操作一律 `404`，客户端以「`GET /kbs/{kb_id}` 变 404」作为删除完成信号。
 
 ### 4.2 文件 `status`
@@ -123,6 +124,8 @@ ready / rebuilding / degraded → migration_pending → rebuilding → ready
 | `failed`   | 索引失败，该次上传**终态**：删除后重传才会重试 | 0             | 失败原因（人读，不解析） |
 
 删除单文件（`DELETE .../files/{file_id}`）是**同步**语义（`204`）：一个文件的拆除是有界的，不引入 `deleting` 状态；`pending`/`indexing` 中删除即取消。
+
+上传门禁与检索门禁共用生命周期判定但不要求既有向量：`provisioning`/`rebuilding`/`migration_pending` → `503`，`deleting` → `404`；`degraded` 且无向量（新建库尚未入第一篇）允许 `POST .../files`（`202`，`status: pending`）。
 
 ### 4.3 OntologyVersion
 
