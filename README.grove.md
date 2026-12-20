@@ -2,7 +2,7 @@
 
 Grove 是**通用本体知识库中间件**：外壳沿用 kotaemon（文件管理、多用户空间隔离、Gradio 控制台、
 引文 UI 全部保留），检索核心换成 Semantica 路线，并在此之上提供本体驱动的实体关系抽取与一套
-面向应用服务的只读 API。
+面向应用服务的读写 API（v2：角色化 token、知识库/文档管理与本体写入）。
 
 它解决的是「每接一个客户都要重造一套知识库」的问题：文件存储、分块、检索、引文、空间隔离、
 控制台这些周边能力不该反复写，而本体与图谱治理应该成为可复用的底座。
@@ -12,13 +12,13 @@ Grove 是**通用本体知识库中间件**：外壳沿用 kotaemon（文件管�
 
 ## 能做什么
 
-| 能力                     | 说明                                                                                                   |
-| ------------------------ | ------------------------------------------------------------------------------------------------------ |
-| 文档索引与检索           | 中文向量召回（本地 bge-small-zh 或 OpenAI 兼容 API）+ 重排 + 引文元数据                                |
-| 图谱腿                   | 每个 chunk 一个 `GroveChunk` 节点写 FalkorDB，幂等 MERGE，随文件删除同步清理                           |
-| **本体驱动抽取（OBIE）** | 业务场景说明 → 生成 OWL 本体（可人工改）→ 按本体约束抽取实体与关系，不符合 domain/range 的被拒         |
-| **知识库即服务 API**     | 7 个只读端点：描述对象、检索、问答、本体导出；应用侧可走 API，也可凭描述对象的坐标直连 Qdrant/FalkorDB |
-| 隔离                     | 索引级 + 行级（private）隔离；每索引独立 collection 与图                                               |
+| 能力                     | 说明                                                                                                                                                  |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 文档索引与检索           | 中文向量召回（本地 bge-small-zh 或 OpenAI 兼容 API）+ 重排 + 引文元数据                                                                               |
+| 图谱腿                   | 每个 chunk 一个 `GroveChunk` 节点写 FalkorDB，幂等 MERGE，随文件删除同步清理                                                                          |
+| **本体驱动抽取（OBIE）** | 业务场景说明 → 生成 OWL 本体（可人工改）→ 按本体约束抽取实体与关系，不符合 domain/range 的被拒                                                        |
+| **知识库即服务 API**     | v2 读写契约（21 个 operation）：token 管理、知识库/文档管理、本体读写、描述对象、检索、问答；应用侧可走 API，也可凭描述对象的坐标直连 Qdrant/FalkorDB |
+| 隔离                     | 索引级 + 行级（private）隔离；每索引独立 collection 与图                                                                                              |
 
 ## 两种用法
 
@@ -46,7 +46,7 @@ set -a; . ./grove.env; set +a
 .venv/bin/python -m ktem.api          # 默认 127.0.0.1:8081
 ```
 
-自测通过（`SELFTEST PASSED: 151/151`）说明这套部署是可用的。
+自测通过（`SELFTEST PASSED: 589/589 checks`）说明这套部署是可用的。
 
 ## 架构
 
@@ -151,6 +151,8 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 `failed` + `status_reason`，需删除后重传。worker 只依赖数据库与存储路径，不依赖 Gradio/UI
 进程内存，`GROVE_SERVE=api` 与 `all` 均可用。
 `GROVE_KB_WORKER=false` 可关闭该线程；`GROVE_KB_WORKER_POLL_SECONDS` 调轮询间隔（默认 2 秒）。
+上传大小上限由 `GROVE_MAX_UPLOAD_BYTES` 控制（默认 50 MiB）；超限 413 `payload_too_large`。
+空库（`degraded` 且尚无向量腿）允许上传第一篇文档，索引完成后转为 `ready`。
 
 镜像自带 `HEALTHCHECK`（`scripts/grove_healthcheck.py`），分别报告 sidecar、模型、reranker
 档位与各依赖；FalkorDB/Qdrant 不通即 unhealthy。
@@ -174,61 +176,82 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 `import semantica`）。
 
 ```bash
-git tag grove-v0.1.2 && git push origin grove-v0.1.2
+git tag grove-v0.3.1 && git push origin grove-v0.3.1
 ```
 
 ## 知识库即服务 API
 
 实现在 `libs/ktem/ktem/api/`（随 ktem 包分发），是**独立 ASGI 应用**，不挂在 Gradio 上——
-API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、版本语义都和聊天 UI 的会话不是
+API 是机器对机器的面，鉴权（Bearer token + 角色/作用域）、错误信封、版本语义都和聊天 UI 的会话不是
 一回事，混在一起会把两者的故障模式绑在一起。
 
-| 端点                                      | 作用                         | 关键点                                                                                              |
-| ----------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------- |
-| `GET /health`                             | 存活 + 各依赖就绪            | 免鉴权；qdrant/falkordb/index_db/ontology/embedding/reranker/chat 分别报告                          |
-| `GET /kbs`                                | 按 token 作用域列库          | 游标分页、`state` 过滤                                                                              |
-| `GET /kbs/{kb_id}`                        | 描述对象（`KbDescriptor`）   | `ETag` + `If-None-Match` → 304；`version` 是计数器                                                  |
-| `POST /kbs/{kb_id}/search`                | 检索 → `RetrievedChunk` 列表 | 走 `SemanticaRetrievalPipeline`                                                                     |
-| `POST /kbs/{kb_id}/chat`                  | 检索 + 生成 + 引文           | 需 `GROVE_CHAT_*`；未配置时 503 点名缺哪些变量                                                      |
-| `GET /kbs/{kb_id}/files`                  | 文件列表（`FileList`）       | `reader+`；游标分页；`deleting` 的库回 404                                                          |
-| `POST /kbs/{kb_id}/files`                 | 上传文档（`multipart`）      | `writer+`；`202` + `Location`/`Retry-After`；超限 413、类型不支持 415、库未就绪 503/404             |
-| `GET /kbs/{kb_id}/files/{file_id}`        | 单文件索引状态               | `reader+`；`status`/`status_reason`/`chunk_count` 轮询对象                                          |
-| `DELETE /kbs/{kb_id}/files/{file_id}`     | 同步删除文档                 | `writer+`；`204`（清 source/docstore/向量/图腿）；重复删 404                                        |
-| `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                 | 当前存储的本体就是唯一版本（内容寻址）                                                              |
-| `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）        | 默认 `turtle`。`json`/`turtle` **总是**可用；`rdfxml`/`json-ld` 需 rdflib，缺失时不列出且请求回 406 |
+| 端点                                              | 作用                         | 关键点                                                                                               |
+| ------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `GET /health`                                     | 存活 + 各依赖就绪            | 免鉴权；qdrant/falkordb/ontology/embedding/reranker/chat 分别报告（index_db 仅在索引库不可用时出现） |
+| `GET /openapi.json` / `GET /docs`                 | 契约原文 / Swagger UI        | 免鉴权；`/docs` 需浏览器能访问 CDN                                                                   |
+| `GET /auth/whoami`                                | 当前 token 身份              | 任意有效 token；返回 `token_id`/`name`/`role`/`kb_ids`/`bootstrap`                                   |
+| `POST /auth/tokens`                               | 签发管理型 token             | unscoped admin；`201`，明文只在这次响应的 `token` 出现一次                                           |
+| `GET /auth/tokens`                                | 列管理型 token               | unscoped admin；新 → 旧；不含明文/哈希，不含 bootstrap                                               |
+| `DELETE /auth/tokens/{token_id}`                  | 吊销 token                   | unscoped admin；`204`；`bootstrap` 不可吊销（409）                                                   |
+| `GET /kbs`                                        | 按 token 作用域列库          | `reader+`；游标分页、`state` 过滤；含 `provisioning`/`deleting`                                      |
+| `POST /kbs`                                       | 创建知识库（异步）           | unscoped admin；`201` + `Location`/`Retry-After`；`provisioning`；重名 409                           |
+| `GET /kbs/{kb_id}`                                | 描述对象（`KbDescriptor`）   | `reader+`；`ETag` + `If-None-Match` → 304；`schema_version="2"`；含 `index_type`/`doc_count`         |
+| `PATCH /kbs/{kb_id}`                              | 改名 / 改描述                | `admin`；`expected_version` 不符 409；重名 409；`deleting` 回 404                                    |
+| `DELETE /kbs/{kb_id}`                             | 删除知识库（异步）           | `admin`；`202` + `Location`/`Retry-After`；`deleting`；轮询直到 `GET` 回 404                         |
+| `GET /kbs/{kb_id}/files`                          | 文件列表（`FileList`）       | `reader+`；游标分页；`deleting` 的库回 404                                                           |
+| `POST /kbs/{kb_id}/files`                         | 上传文档（`multipart`）      | `writer+`；`202` + `Location`/`Retry-After`；超限 413、类型不支持 415、库未就绪 503/404              |
+| `GET /kbs/{kb_id}/files/{file_id}`                | 单文件索引状态               | `reader+`；`status`/`status_reason`/`chunk_count` 轮询对象                                           |
+| `DELETE /kbs/{kb_id}/files/{file_id}`             | 同步删除文档                 | `writer+`；`204`（清 source/docstore/向量/图腿）；重复删 404                                         |
+| `PUT /kbs/{kb_id}/ontology`                       | 写入本体（追加新版本）       | `admin`；`If-Match` 不符 409；`201` + `Location`/`ETag`；只改定义，不触发重抽                        |
+| `GET /kbs/{kb_id}/ontology/versions`              | 本体版本列表                 | `reader+`；新 → 旧；`current`/`is_current` 标记现行版本                                              |
+| `GET /kbs/{kb_id}/ontology/versions/{version_id}` | 本体定义（`format=`）        | 默认 `turtle`。`json`/`turtle` **总是**可用；`rdfxml`/`json-ld` 需 rdflib，缺失时不列出且请求回 406  |
+| `POST /kbs/{kb_id}/search`                        | 检索 → `RetrievedChunk` 列表 | `reader+`；走 `SemanticaRetrievalPipeline`；响应含 `mode`/`reranked_by`/`degraded`                   |
+| `POST /kbs/{kb_id}/chat`                          | 检索 + 生成 + 引文           | `reader+`；需 `GROVE_CHAT_*`；响应含 `grounded`/`degraded`/`model`                                   |
 
 契约权威是 [grove-openapi.yaml](grove-openapi.yaml)。**接入方请读 [docs/INTEGRATION.md](docs/INTEGRATION.md)**
-（完整接入指南：两个入口、鉴权、端点表、状态与错误码、路径 A/B 选型与 semantica 实例用法），
-本文只写部署侧。
+（完整接入指南：两个入口、鉴权与角色、端点表、知识库/文档/本体写、状态与错误码、路径 A/B 选型与
+semantica 实例用法），本文只写部署侧。
 
-> **契约版本提示**：`grove-openapi.yaml` 已升级为 **v2**（21 个 operation，新增角色化 token、知识库/文档写端点与本体写入；
-> 设计见 [docs/API_V2_DESIGN.md](docs/API_V2_DESIGN.md)）。服务端已实现 token/KB 管理与文档端点；
-> 仅 `PUT /kbs/{kb_id}/ontology`（Stage 4）待实现，因此 `scripts/check_grove_api_schema.py` 默认比对
-> 目前只剩这 1 个 operation（schema 差异 0）。
+> **契约版本提示**：`grove-openapi.yaml` 与 `libs/ktem/ktem/api/` 已同步到 **v2**
+> （`info.version: 2.0.0`，21 个 operation / 42 个 schema，新增角色化 token、知识库/文档写端点与
+> 本体写入；设计见 [docs/API_V2_DESIGN.md](docs/API_V2_DESIGN.md)）。线上发布标签为
+> `grove-v0.3.1`；`scripts/check_grove_api_schema.py` 结构校验与 schema parity 均为 PASS。
 
-### 鉴权与凭证
+### 鉴权与凭证（v2）
 
-单静态 Bearer token（每部署一个），`GROVE_API_KEY` 为空或短于 16 字符**拒绝启动**。
-token 带 `kb_ids` 作用域；作用域外的库返回 **404 而非 403**，避免被用来探测存在性。
+Bearer token 鉴权（除 `GET /health`、`GET /openapi.json`、`GET /docs` 外都要）。
+`GROVE_API_KEY` 是部署的 **bootstrap token**（admin），为空或短于 16 字符**拒绝启动**；
+`GROVE_KB_IDS`（逗号分隔的 kb id）把 bootstrap 收窄为 scoped admin——此时它不再能建库或
+管理 token（`POST /kbs`、`/auth/tokens*` 回 403 `unscoped_admin_required`）。
+
+管理型 token 由 unscoped admin 通过 `POST /auth/tokens` 签发，带 `role`
+（`reader` ⊂ `writer` ⊂ `admin`）与可选 `kb_ids` 作用域；Grove 只存哈希，明文只在 201 响应
+出现一次，吊销（`DELETE /auth/tokens/{token_id}`）即时生效。bootstrap 不出现在 token 列表，
+也不能通过 API 吊销（409），轮换方式 = 改 `GROVE_API_KEY` 并重启。
+判定顺序：认证 401 → 作用域 404 → 角色 403 → 资源/状态；作用域外的库**永远返回 404 而非
+403**，避免被用来探测存在性。
 存储凭证（`KH_SEMANTICA_QDRANT_API_KEY` / `KH_SEMANTICA_GRAPH_PASSWORD`）只用于 Grove
 自己的连接；描述对象只报**凭证类型**（`api_key`/`none`），绝不回传值。
 
 ### 自测与契约校验
 
 ```bash
-# 一键自测：自造知识库 → 起服务 → 打全部 7 个端点 → 清理（不需应用、不需客户数据）
+# 一键自测（v2）：自造知识库 → 起服务 → 打全部 21 个 operation → 清理（不需应用、不需客户数据）
 .venv/bin/python scripts/grove_selftest.py
+# 通过时输出 SELFTEST PASSED: 589/589 checks
 
-# 契约一致性：逐 schema/字段比对代码与 spec
+# 契约一致性：逐 schema/字段比对代码与 spec（应输出 structure PASS + schema parity PASS）
 .venv/bin/python scripts/check_grove_api_schema.py --spec grove-openapi.yaml
 
 # 控制台 E2E 烟测（建库 → 重启 → 上传索引 → API 验证 → 清理，见 docs/CONSOLE_SMOKE.md）
 .venv/bin/python scripts/smoke_console_flow.py --help
 ```
 
-自测覆盖：鉴权 401、越权 404、`ETag`→304、请求校验 400、`kb_version_stale` 409、
-`kb_rebuilding` / `kb_not_ready` 503（真的写 `grove_rebuilding` 与空库触发）、本体 turtle
-导出 3 个类不塌陷 + rdflib 往返、`version` 计数器稳定与推进。
+自测覆盖（589 checks）：鉴权 401 / 角色 403 / 越权 404、`ETag`→304、请求校验 400、
+`kb_version_stale` 409 / `conflict` 409、`kb_rebuilding` / `kb_not_ready` 503（真的写
+`grove_rebuilding` 与空库触发）、token 签发/列表/吊销与 bootstrap 不可吊销、知识库
+创建/改名/删除（`provisioning`/`deleting` 轮询）、文档上传/轮询/删除（含空库首篇）、本体
+版本读写与 turtle 导出 3 个类不塌陷 + rdflib 往返、`version` 计数器稳定与推进。
 
 ### 文件表与旧文档回填
 
@@ -242,12 +265,19 @@ source，`status=ready`，`chunk_count` 取 `index__{kb}__index` 的去重 targe
 
 ### 状态与版本的真实来源
 
-这三个状态都是真判，不是占位：
+状态都是真判，不是占位（优先级：`deleting` > `provisioning` > `rebuilding` >
+`migration_pending` > `degraded` > `ready`）：
 
+- `provisioning` / `deleting`：索引行上的 `grove_provisioning` / `grove_deleting` 覆盖键，
+  由后台 KB worker 消费并清除（`GROVE_KB_WORKER`，轮询间隔
+  `GROVE_KB_WORKER_POLL_SECONDS`，默认 2 秒；数据库行即队列，重启自动恢复）。
 - `rebuilding`：索引行上的 `grove_rebuilding` 覆盖键（仓库没有重建引擎，只有索引工具会写）。
   置位时 `/search`、`/chat` 回 503 + `Retry-After`。
 - `migration_pending`：盘上向量维度 ≠ 当前配置模型输出维度。语义即「存的是旧 embedding 的向量」。
-- `kb_not_ready`：该库没有任何向量。
+- `degraded`：某腿不可用/为空，或空库尚无第一篇文档（`state_reason` 说明）。有向量时检索照常
+  但标 `degraded: true`；无向量时检索回 `503 kb_not_ready`，但**文件上传允许**（空库首篇）。
+- `kb_not_ready`：检索/问答在没有任何向量（`provisioning`、`migration_pending`、空 `degraded`）
+  时的 503 错误码；本体写要求 `ready`，否则也回 `kb_not_ready`。
 
 `version` 是计数器：索引行存 `grove_kb_version` 与其内容摘要，摘要变了才 +1
 （`BEGIN IMMEDIATE` 内读-改-写，不覆盖 app 自己的 config 键）。`etag` 由 `version` + 摘要派生。
@@ -262,6 +292,11 @@ source，`status=ready`，`chunk_count` 取 `index__{kb}__index` 的去重 targe
 | 请求 body 有 spec 未定义字段                                | 400 `invalid_request`                                                                    |
 | 本体 `format` 不可用（`rdfxml`/`json-ld` 在 rdflib 缺失时） | 406，且 `ontology.formats` 不会宣称它。`json`/`turtle` 永远可用（turtle 是自写序列化器） |
 | `/chat` 未配模型                                            | 503 `upstream_unavailable`，message 点名缺哪个变量                                       |
+| 角色不足 / 超出作用域                                       | 作用域外固定 404 `not_found`（防探测）；作用域内角色不足 403 `forbidden`                 |
+| 上传超过 `GROVE_MAX_UPLOAD_BYTES`（默认 50 MiB）            | 413 `payload_too_large`（`details.max_bytes`），落盘前拒绝                               |
+| 上传类型不在 loader 白名单内                                | 415 `unsupported_media_type`（`details.content_type`），落库前拒绝                       |
+| 知识库重名 / 吊销 bootstrap token                           | 409 `conflict`（`details.reason = name_taken` / `bootstrap_token`）                      |
+| `expected_version` / `If-Match` 与当前不符                  | 409 `kb_version_stale`（重拉描述对象后重试一次）                                         |
 
 `vectors` 也可能为 `null`（该 kb 当前后端实测不到向量腿，没有坐标可报）。
 `vectors.backend=faiss` 时 `access.granted_legs` **不含** `vector`——faiss 是 Grove 进程内的
@@ -278,6 +313,10 @@ source，`status=ready`，`chunk_count` 取 `index__{kb}__index` 的去重 targe
 
 不符合本体的抽取会被拒（domain/range 违规、未知谓词），拒绝原因可读。
 实测：13 篇真实文档 → 实体 236 条全过本体、关系 114 条过滤 7%、成本约 ¥0.04。
+
+API v2 可通过 `PUT /kbs/{kb_id}/ontology`（admin，JSON `OntologyDocument`）把整份本体作为
+新版本导入（`source: "imported"`）；旧版本保留可读。它只改定义，不触发已索引文档的重新抽取
+（重抽仍是操作员重建动作，不在契约内）。
 
 ## 外部 embedding / rerank API
 
