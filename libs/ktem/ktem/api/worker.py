@@ -18,12 +18,13 @@ in-memory index objects.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .config import GroveApiSettings
 from .errors import GroveError
@@ -31,14 +32,30 @@ from .index_store import (
     CONFIG_DELETING,
     CONFIG_PROVISIONING,
     SEMANTICA_INDEX_TYPE,
+    FileRecord,
     IndexRow,
+    chunk_count_for_file,
+    claim_pending_file,
     delete_index_row,
+    fail_file_indexing,
+    finish_file_indexing,
     finish_provisioning,
     index_db_path,
     list_index_rows,
+    list_pending_files,
+    load_index_row,
+    now_iso,
+    recover_interrupted_files,
 )
 
-__all__ = ["KbTaskRunner", "KbTaskRunnerLike", "KbWorker"]
+__all__ = [
+    "KbTaskRunner",
+    "KbTaskRunnerLike",
+    "KbWorker",
+    "upload_dir",
+    "upload_path",
+    "remove_upload_dir",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +94,37 @@ def _safe_kb_id(kb_id: str) -> str:
     if not kb_id.isalnum():
         raise GroveError("internal", f"refusing table operations for kb_id {kb_id!r}")
     return kb_id
+
+
+def _safe_file_id(file_id: str) -> str:
+    if not file_id or not all(ch.isalnum() or ch in "-_" for ch in file_id):
+        raise GroveError(
+            "internal", f"refusing path operations for file_id {file_id!r}"
+        )
+    return file_id
+
+
+def upload_dir(kb_id: str, file_id: str) -> Path:
+    """Directory holding one upload's original bytes before/after indexing."""
+    return (
+        _filestorage_base()
+        / f"index_{_safe_kb_id(str(kb_id))}"
+        / "uploads"
+        / _safe_file_id(str(file_id))
+    )
+
+
+def upload_path(kb_id: str, file_id: str, file_name: str) -> Path:
+    """Stored upload path; the basename is the original filename so the
+    indexing pipeline records ``Source.name``/chunk metadata with that name."""
+    safe_name = Path(str(file_name).replace("\\", "/")).name
+    if not safe_name or safe_name in (".", ".."):
+        raise GroveError("internal", f"refusing upload path for {file_name!r}")
+    return upload_dir(kb_id, file_id) / safe_name
+
+
+def remove_upload_dir(kb_id: str, file_id: str) -> None:
+    shutil.rmtree(upload_dir(kb_id, file_id), ignore_errors=True)
 
 
 # --- provisioning / teardown ---------------------------------------------
@@ -260,8 +308,47 @@ def _delete_graph(collection: str) -> None:
         logger.warning("graph cleanup skipped for %s: %s", graph_name, exc)
 
 
+def _has_index_artifacts(row: IndexRow, file_id: str) -> bool:
+    """Whether the kb's source/relation ledger still holds rows for this file."""
+    kb_id = _safe_kb_id(str(row.kb_id))
+    path = index_db_path()
+    if not path.is_file():
+        return False
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        for table, column in (
+            (f"index__{kb_id}__source", "id"),
+            (f"index__{kb_id}__index", "source_id"),
+        ):
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table,),
+            ).fetchone()
+            if exists is None:
+                continue
+            row_found = connection.execute(
+                f"SELECT 1 FROM {table} WHERE {column} = ? LIMIT 1",  # noqa: S608
+                (file_id,),
+            ).fetchone()
+            if row_found is not None:
+                return True
+    except sqlite3.Error:
+        return False
+    finally:
+        connection.close()
+    return False
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 class KbTaskRunner:
-    """The real work behind provisioning and teardown.
+    """The real work behind provisioning, teardown and file indexing.
 
     Injectable into :class:`KbWorker` so tests can run the queue synchronously
     without Qdrant/FalkorDB or a filesystem layout.
@@ -287,13 +374,109 @@ class KbTaskRunner:
             if row.index_type == SEMANTICA_INDEX_TYPE:
                 _delete_graph(collection)
 
+    def _build_index(self, row: IndexRow):
+        """Build the kb's index object from DB config, independent of the UI."""
+        kb_id = str(row.kb_id)
+        index_id: int | str = int(kb_id) if kb_id.isdigit() else kb_id
+        if row.is_semantica:
+            from ktem.index.file.semantica import SemanticaFileIndex as index_cls
+        else:
+            from ktem.index.file import FileIndex as index_cls
+        index = index_cls(app=None, id=index_id, name=row.name, config=dict(row.config))
+        index.on_start()
+        return index
+
+    def _store_uploaded_source(
+        self, pipeline: Any, file_record: FileRecord, path: Path
+    ) -> None:
+        """Record the Source row under the API's file_id and copy the bytes.
+
+        ``IndexPipeline.stream`` would allocate its own uuid and dedupe by
+        filename; the API's file_id is the identity returned at upload and used
+        by ``file_ids`` filters, so the row is created explicitly with it.
+        """
+        from ktem.db.models import engine
+        from sqlalchemy.orm import Session
+
+        file_hash = _sha256_file(path)
+        fs_dir = Path(str(pipeline.FSPath))
+        fs_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, fs_dir / file_hash)
+        source = pipeline.Source(
+            id=file_record.file_id,
+            name=file_record.file_name,
+            path=file_hash,
+            size=file_record.size_bytes or path.stat().st_size,
+            user="",
+        )
+        with Session(engine) as session:
+            session.add(source)
+            session.commit()
+
+    def _delete_indexed_artifacts(self, row: IndexRow, file_record: FileRecord) -> None:
+        """Clean source/index rows, docstore and vector/graph legs for a file."""
+        if not _has_index_artifacts(row, file_record.file_id):
+            return
+        index = self._build_index(row)
+        doc_pipeline = index.get_indexing_pipeline({}, "")
+        per_file = doc_pipeline.route(Path(file_record.file_name or "file.txt"))
+        per_file.delete_file(file_record.file_id)
+
+    def index_file(self, row: IndexRow, file_record: FileRecord) -> int:
+        """Parse, chunk, embed and write one uploaded file; returns chunk count."""
+        kb_id = str(row.kb_id)
+        path = upload_path(kb_id, file_record.file_id, file_record.file_name)
+        if not path.is_file():
+            raise GroveError(
+                "internal",
+                f"uploaded file for {file_record.file_id} is missing at {path}",
+            )
+        index = self._build_index(row)
+        doc_pipeline = index.get_indexing_pipeline({}, "")
+        if _has_index_artifacts(row, file_record.file_id):
+            # An interrupted earlier run may have written partial legs; clean
+            # them before indexing again.
+            per_file = doc_pipeline.route(Path(file_record.file_name or "file.txt"))
+            per_file.delete_file(file_record.file_id)
+        self._store_uploaded_source(doc_pipeline, file_record, path)
+        per_file = doc_pipeline.route(path)
+        from llama_index.core.readers.file.base import default_file_metadata_func
+
+        extra_info = default_file_metadata_func(str(path))
+        extra_info["file_id"] = file_record.file_id
+        extra_info["collection_name"] = getattr(per_file, "collection_name", "") or ""
+        docs = per_file.loader.load_data(path, extra_info=extra_info)
+        chunk_stream = per_file.handle_docs(
+            docs, file_record.file_id, file_record.file_name
+        )
+        while True:
+            try:
+                next(chunk_stream)
+            except StopIteration:
+                break
+        per_file.finish(file_record.file_id, path)
+        return chunk_count_for_file(kb_id, file_record.file_id)
+
+    def delete_file(self, row: IndexRow, file_record: FileRecord) -> None:
+        """Synchronously remove one file's indexed legs and uploaded bytes."""
+        self._delete_indexed_artifacts(row, file_record)
+        remove_upload_dir(str(row.kb_id), file_record.file_id)
+
 
 class KbTaskRunnerLike(Protocol):
     """What :class:`KbWorker` needs from a runner (real or test double)."""
 
-    def provision(self, row: IndexRow) -> None: ...
+    def provision(self, row: IndexRow) -> None:
+        ...
 
-    def delete(self, row: IndexRow) -> None: ...
+    def delete(self, row: IndexRow) -> None:
+        ...
+
+    def index_file(self, row: IndexRow, file_record: FileRecord) -> int:
+        ...
+
+    def delete_file(self, row: IndexRow, file_record: FileRecord) -> None:
+        ...
 
 
 class KbWorker:
@@ -308,12 +491,17 @@ class KbWorker:
         self.settings = settings
         self.runner = runner or KbTaskRunner(settings)
         self.poll_seconds = float(
-            poll_seconds if poll_seconds is not None else settings.kb_worker_poll_seconds
+            poll_seconds
+            if poll_seconds is not None
+            else settings.kb_worker_poll_seconds
         )
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._recovered = False
+        self._kb_locks_guard = threading.Lock()
+        self._kb_locks: dict[str, Any] = {}
 
     def wake(self) -> None:
         """Ask a running worker thread to poll now instead of on the timer."""
@@ -363,6 +551,96 @@ class KbWorker:
             return False
         return True
 
+    def _kb_lock(self, kb_id: str) -> Any:
+        with self._kb_locks_guard:
+            lock = self._kb_locks.get(kb_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._kb_locks[kb_id] = lock
+            return lock
+
+    def _recover_interrupted_files(self) -> None:
+        """Restart recovery: rows left in ``indexing`` go back to ``pending``.
+
+        Chosen over marking them failed: a restart is a process fact, not a
+        verdict on the document, so the pending queue simply re-claims them
+        (which is safe because the runner cleans partial legs first).
+        """
+        try:
+            reset = recover_interrupted_files(now_iso())
+        except Exception as exc:  # noqa: BLE001 - never kill the worker loop
+            logger.warning("cannot recover interrupted file indexing: %s", exc)
+            return
+        if reset:
+            logger.warning("re-queued %d file(s) interrupted while indexing", reset)
+
+    def _drain_file_queue(self) -> int:
+        """Claim and index pending files, one at a time per knowledge base."""
+        try:
+            pending = list_pending_files()
+        except GroveError as exc:
+            logger.warning("file worker cannot read pending rows: %s", exc)
+            return 0
+        completed = 0
+        for pending_file in pending:
+            kb_id = str(pending_file.kb_id)
+            with self._kb_lock(kb_id):
+                try:
+                    row = load_index_row(kb_id)
+                except GroveError as exc:
+                    logger.warning("file worker cannot load kb %s: %s", kb_id, exc)
+                    continue
+                if row is None or bool(row.config.get(CONFIG_DELETING)):
+                    continue
+                claimed = claim_pending_file(pending_file.file_id, now_iso())
+                if claimed is None:
+                    continue
+                try:
+                    chunk_count = self.runner.index_file(row, claimed)
+                except Exception as exc:  # noqa: BLE001 - terminal for this upload
+                    reason = (str(exc) or repr(exc))[:1000]
+                    logger.warning(
+                        "file indexing failed for %s (kb %s): %s",
+                        claimed.file_id,
+                        kb_id,
+                        reason,
+                    )
+                    try:
+                        fail_file_indexing(
+                            claimed.file_id,
+                            status_reason=reason,
+                            updated_at=now_iso(),
+                        )
+                    except Exception:  # noqa: BLE001 - worker loop must survive
+                        logger.exception("cannot mark file %s failed", claimed.file_id)
+                    continue
+                try:
+                    recorded = finish_file_indexing(
+                        claimed.file_id,
+                        chunk_count=int(chunk_count),
+                        indexed_at=now_iso(),
+                        updated_at=now_iso(),
+                    )
+                except Exception:  # noqa: BLE001 - worker loop must survive
+                    logger.exception(
+                        "cannot record completion for file %s", claimed.file_id
+                    )
+                    continue
+                if not recorded:
+                    # The file was deleted while indexing (cancel): clean up the
+                    # legs the run just wrote so nothing is left unreachable.
+                    try:
+                        self.runner.delete_file(row, claimed)
+                    except Exception as exc:  # noqa: BLE001 - best effort
+                        logger.warning(
+                            "cleanup after cancelled indexing failed for %s: %s",
+                            claimed.file_id,
+                            exc,
+                        )
+                    continue
+                completed += 1
+        return completed
+
     def run_once(self) -> int:
         """Process every pending row once; returns how many tasks succeeded.
 
@@ -371,6 +649,9 @@ class KbWorker:
         failure part-way through just leaves the flag set for the next pass.
         """
         with self._lock:
+            if not self._recovered:
+                self._recovered = True
+                self._recover_interrupted_files()
             try:
                 rows = list_index_rows()
             except GroveError as exc:
@@ -379,12 +660,11 @@ class KbWorker:
             completed = 0
             for row in rows:
                 if bool(row.config.get(CONFIG_DELETING)):
-                    if self._run_task(
-                        row, self.runner.delete, delete_index_row
-                    ):
+                    if self._run_task(row, self.runner.delete, delete_index_row):
                         completed += 1
                 elif bool(row.config.get(CONFIG_PROVISIONING)) and self._run_task(
                     row, self.runner.provision, finish_provisioning
                 ):
                     completed += 1
+            completed += self._drain_file_queue()
             return completed

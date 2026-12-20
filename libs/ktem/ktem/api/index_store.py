@@ -28,15 +28,19 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import secrets
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from .config import GroveApiSettings
 from .errors import GroveError
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "SEMANTICA_INDEX_TYPE",
@@ -44,6 +48,7 @@ __all__ = [
     "GRAPH_SCHEMA_VERSION",
     "IndexRow",
     "TokenRecord",
+    "FileRecord",
     "index_db_path",
     "load_index_row",
     "list_index_rows",
@@ -60,6 +65,20 @@ __all__ = [
     "list_token_records",
     "find_token_by_hash",
     "delete_token_record",
+    "create_file_record",
+    "list_file_records",
+    "get_file_record",
+    "delete_file_record",
+    "purge_file_source_rows",
+    "ensure_files_backfilled",
+    "backfill_all_files",
+    "claim_pending_file",
+    "finish_file_indexing",
+    "fail_file_indexing",
+    "list_pending_files",
+    "recover_interrupted_files",
+    "chunk_count_for_file",
+    "now_iso",
     "VectorLegFacts",
     "faiss_store_facts",
     "qdrant_collection_facts",
@@ -489,15 +508,42 @@ def delete_index_row(kb_id: str) -> bool:
 def doc_count(kb_id: str) -> int:
     """Number of documents attached to a knowledge base.
 
-    The file table (``grove__files``) arrives with the file endpoints; until
-    then the count is the index's own source table -- one row per indexed
-    document. A kb without a source table yet holds no documents.
+    The authoritative count is ``grove__files`` (all statuses included). Rows
+    for documents indexed before the file table existed -- the seeded demo
+    corpus, or anything the UI indexed -- are backfilled from the kb's
+    ``index__{kb_id}__source`` table on first read, once and without
+    duplicates. If the database is read-only and the table cannot be created,
+    the source table remains a truthful fallback so the descriptor never lies
+    about how many documents the kb holds.
     """
     if not kb_id.isalnum():
         return 0
     path = index_db_path()
     if not path.is_file():
         return 0
+    try:
+        ensure_files_backfilled(kb_id)
+    except GroveError as exc:
+        logger.warning("cannot backfill grove__files for kb %s: %s", kb_id, exc)
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM grove__files WHERE kb_id = ?", (kb_id,)
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                logger.warning("cannot count grove__files for kb %s: %s", kb_id, exc)
+        except sqlite3.Error as exc:
+            logger.warning("cannot count grove__files for kb %s: %s", kb_id, exc)
+    finally:
+        connection.close()
+    return _source_doc_count(path, kb_id)
+
+
+def _source_doc_count(path: Path, kb_id: str) -> int:
+    """Legacy count from the kb's source table (read-only fallback only)."""
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         try:
@@ -509,6 +555,451 @@ def doc_count(kb_id: str) -> int:
     finally:
         connection.close()
     return int(row[0]) if row else 0
+
+
+# --- files ----------------------------------------------------------------
+
+#: API-side file metadata and status machine (design §8.2). The original bytes
+#: and chunks live in the existing source/index/docstore/vector/graph legs;
+#: this table is the API's own view so the file endpoints never depend on UI
+#: in-memory objects.
+def _create_files_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS grove__files ("
+        "file_id TEXT PRIMARY KEY, "
+        "kb_id TEXT NOT NULL, "
+        "file_name TEXT NOT NULL, "
+        "content_type TEXT, "
+        "size_bytes INTEGER NOT NULL DEFAULT 0, "
+        "status TEXT NOT NULL, "
+        "status_reason TEXT, "
+        "chunk_count INTEGER NOT NULL DEFAULT 0, "
+        "created_at TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL, "
+        "indexed_at TEXT)"
+    )
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    """One ``grove__files`` row."""
+
+    file_id: str
+    kb_id: str
+    file_name: str
+    content_type: str | None
+    size_bytes: int
+    status: str
+    status_reason: str | None
+    chunk_count: int
+    created_at: str
+    updated_at: str
+    indexed_at: str | None
+
+
+def now_iso() -> str:
+    """Current timestamp as ISO-8601 with offset (``date-time`` format)."""
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
+
+
+def _file_record_from_row(row: tuple) -> FileRecord:
+    return FileRecord(
+        file_id=str(row[0]),
+        kb_id=str(row[1]),
+        file_name=str(row[2] or ""),
+        content_type=None if row[3] is None else str(row[3]),
+        size_bytes=int(row[4] or 0),
+        status=str(row[5] or "pending"),
+        status_reason=None if row[6] is None else str(row[6]),
+        chunk_count=int(row[7] or 0),
+        created_at=str(row[8] or ""),
+        updated_at=str(row[9] or ""),
+        indexed_at=None if row[10] is None else str(row[10]),
+    )
+
+
+def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    return row is not None
+
+
+def _source_timestamp(raw: Any) -> str | None:
+    """A ``date_created`` cell normalised to an offset ISO timestamp."""
+    if raw in (None, ""):
+        return None
+    parsed: datetime | None
+    if isinstance(raw, (int, float)):
+        try:
+            parsed = datetime.fromtimestamp(float(raw)).astimezone()
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        text = str(raw).strip()
+        parsed = None
+        try:
+            parsed = datetime.fromtimestamp(float(text)).astimezone()
+        except (ValueError, OverflowError, OSError):
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+    return parsed.isoformat(timespec="seconds")
+
+
+def _file_chunk_count(connection: sqlite3.Connection, kb_id: str, file_id: str) -> int:
+    table = f"index__{kb_id}__index"
+    if not _table_exists(connection, table):
+        return 0
+    row = connection.execute(
+        f"SELECT COUNT(DISTINCT target_id) FROM {table} "  # noqa: S608
+        "WHERE source_id = ? AND target_id IS NOT NULL "
+        "AND relation_type IN ('vector', 'document')",
+        (file_id,),
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _files_backfill_needed(kb_id: str) -> bool:
+    path = index_db_path()
+    if not path.is_file():
+        return False
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        has_files = _table_exists(connection, "grove__files")
+        source = f"index__{kb_id}__source"
+        if not _table_exists(connection, source):
+            return False
+        if not has_files:
+            return True
+        row = connection.execute(
+            f"SELECT COUNT(*) FROM {source} s WHERE NOT EXISTS "  # noqa: S608
+            "(SELECT 1 FROM grove__files f WHERE f.file_id = s.id)"
+        ).fetchone()
+        return bool(row and int(row[0] or 0) > 0)
+    except sqlite3.Error:
+        return False
+    finally:
+        connection.close()
+
+
+def _backfill_kb(connection: sqlite3.Connection, kb_id: str) -> int:
+    """Insert missing ``grove__files`` rows from the kb's source table."""
+    source = f"index__{kb_id}__source"
+    if not _table_exists(connection, source):
+        return 0
+    rows = connection.execute(
+        f"SELECT id, name, size, date_created FROM {source} ORDER BY id"  # noqa: S608
+    ).fetchall()
+    inserted = 0
+    for source_id, name, size, date_created in rows:
+        if source_id in (None, ""):
+            continue
+        file_id = str(source_id)
+        exists = connection.execute(
+            "SELECT 1 FROM grove__files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        if exists is not None:
+            continue
+        timestamp = _source_timestamp(date_created) or now_iso()
+        connection.execute(
+            "INSERT INTO grove__files (file_id, kb_id, file_name, "
+            "content_type, size_bytes, status, status_reason, chunk_count, "
+            "created_at, updated_at, indexed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                file_id,
+                kb_id,
+                str(name or file_id),
+                None,
+                int(size or 0),
+                "ready",
+                None,
+                _file_chunk_count(connection, kb_id, file_id),
+                timestamp,
+                timestamp,
+                timestamp,
+            ),
+        )
+        inserted += 1
+    return inserted
+
+
+def ensure_files_backfilled(kb_id: str) -> None:
+    """Create/backfill ``grove__files`` for one kb when legacy rows are missing."""
+    if not kb_id.isalnum():
+        return
+    if not _files_backfill_needed(kb_id):
+        return
+    with _write_transaction() as connection:
+        _create_files_table(connection)
+        _backfill_kb(connection, kb_id)
+
+
+def backfill_all_files() -> int:
+    """Create ``grove__files`` and backfill every kb (called at API startup)."""
+    with _write_transaction() as connection:
+        _create_files_table(connection)
+        rows = connection.execute("SELECT id FROM ktem__index ORDER BY id").fetchall()
+        total = 0
+        for (raw_kb_id,) in rows:
+            kb_id = str(raw_kb_id)
+            if kb_id.isalnum():
+                total += _backfill_kb(connection, kb_id)
+        return total
+
+
+def create_file_record(
+    *,
+    file_id: str,
+    kb_id: str,
+    file_name: str,
+    content_type: str | None,
+    size_bytes: int,
+    created_at: str,
+) -> FileRecord:
+    """Insert a pending file row (creating ``grove__files`` on first use)."""
+    with _write_transaction() as connection:
+        _create_files_table(connection)
+        connection.execute(
+            "INSERT INTO grove__files (file_id, kb_id, file_name, "
+            "content_type, size_bytes, status, status_reason, chunk_count, "
+            "created_at, updated_at, indexed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                file_id,
+                kb_id,
+                file_name,
+                content_type,
+                int(size_bytes),
+                "pending",
+                None,
+                0,
+                created_at,
+                created_at,
+                None,
+            ),
+        )
+    return FileRecord(
+        file_id=file_id,
+        kb_id=kb_id,
+        file_name=file_name,
+        content_type=content_type,
+        size_bytes=int(size_bytes),
+        status="pending",
+        status_reason=None,
+        chunk_count=0,
+        created_at=created_at,
+        updated_at=created_at,
+        indexed_at=None,
+    )
+
+
+def list_file_records(kb_id: str, limit: int, offset: int) -> list[FileRecord]:
+    """A page of file rows, oldest first (``created_at`` then ``file_id``)."""
+    ensure_files_backfilled(kb_id)
+    path = index_db_path()
+    if not path.is_file():
+        return []
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            rows = connection.execute(
+                "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
+                "status, status_reason, chunk_count, created_at, updated_at, "
+                "indexed_at FROM grove__files WHERE kb_id = ? "
+                "ORDER BY created_at ASC, file_id ASC LIMIT ? OFFSET ?",
+                (kb_id, int(limit), int(offset)),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise GroveError(
+                "internal", f"cannot list files for kb {kb_id}: {exc}"
+            ) from exc
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "internal", f"cannot list files for kb {kb_id}: {exc}"
+            ) from exc
+    finally:
+        connection.close()
+    return [_file_record_from_row(row) for row in rows]
+
+
+def get_file_record(kb_id: str, file_id: str) -> FileRecord | None:
+    """One file row scoped to its kb, or ``None``."""
+    ensure_files_backfilled(kb_id)
+    path = index_db_path()
+    if not path.is_file():
+        return None
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            row = connection.execute(
+                "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
+                "status, status_reason, chunk_count, created_at, updated_at, "
+                "indexed_at FROM grove__files "
+                "WHERE kb_id = ? AND file_id = ?",
+                (kb_id, file_id),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise GroveError("internal", f"cannot read file {file_id}: {exc}") from exc
+        except sqlite3.Error as exc:
+            raise GroveError("internal", f"cannot read file {file_id}: {exc}") from exc
+    finally:
+        connection.close()
+    return _file_record_from_row(row) if row else None
+
+
+def delete_file_record(kb_id: str, file_id: str) -> bool:
+    """Delete one file row; ``False`` when it was already gone."""
+    with _write_transaction() as connection:
+        if not _table_exists(connection, "grove__files"):
+            return False
+        cursor = connection.execute(
+            "DELETE FROM grove__files WHERE kb_id = ? AND file_id = ?",
+            (kb_id, file_id),
+        )
+        return cursor.rowcount > 0
+
+
+def purge_file_source_rows(kb_id: str, file_id: str) -> None:
+    """Drop any remaining SQL source/relation rows for a deleted file.
+
+    The real runner deletes these through the indexing pipeline; this is the
+    idempotent backstop so a deleted file cannot be resurrected by backfill.
+    """
+    if not kb_id.isalnum():
+        return
+    with _write_transaction() as connection:
+        for table, column in (
+            (f"index__{kb_id}__source", "id"),
+            (f"index__{kb_id}__index", "source_id"),
+        ):
+            if not _table_exists(connection, table):
+                continue
+            connection.execute(
+                f"DELETE FROM {table} WHERE {column} = ?",  # noqa: S608
+                (file_id,),
+            )
+
+
+def claim_pending_file(file_id: str, updated_at: str) -> FileRecord | None:
+    """Atomically move one ``pending`` row to ``indexing``."""
+    with _write_transaction() as connection:
+        if not _table_exists(connection, "grove__files"):
+            return None
+        cursor = connection.execute(
+            "UPDATE grove__files SET status = 'indexing', status_reason = NULL, "
+            "updated_at = ? WHERE file_id = ? AND status = 'pending'",
+            (updated_at, file_id),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = connection.execute(
+            "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
+            "status, status_reason, chunk_count, created_at, updated_at, "
+            "indexed_at FROM grove__files WHERE file_id = ?",
+            (file_id,),
+        ).fetchone()
+    return _file_record_from_row(row) if row else None
+
+
+def finish_file_indexing(
+    file_id: str, *, chunk_count: int, indexed_at: str, updated_at: str
+) -> bool:
+    """Mark a claimed row ``ready``; ``False`` when it vanished (cancelled)."""
+    with _write_transaction() as connection:
+        if not _table_exists(connection, "grove__files"):
+            return False
+        cursor = connection.execute(
+            "UPDATE grove__files SET status = 'ready', status_reason = NULL, "
+            "chunk_count = ?, indexed_at = ?, updated_at = ? "
+            "WHERE file_id = ? AND status = 'indexing'",
+            (int(chunk_count), indexed_at, updated_at, file_id),
+        )
+        return cursor.rowcount > 0
+
+
+def fail_file_indexing(file_id: str, *, status_reason: str, updated_at: str) -> bool:
+    """Mark a claimed row ``failed`` (terminal for this upload)."""
+    with _write_transaction() as connection:
+        if not _table_exists(connection, "grove__files"):
+            return False
+        cursor = connection.execute(
+            "UPDATE grove__files SET status = 'failed', status_reason = ?, "
+            "chunk_count = 0, indexed_at = NULL, updated_at = ? "
+            "WHERE file_id = ? AND status IN ('indexing', 'pending')",
+            (status_reason, updated_at, file_id),
+        )
+        return cursor.rowcount > 0
+
+
+def list_pending_files() -> list[FileRecord]:
+    """Every ``pending`` row in creation order (the worker's queue)."""
+    path = index_db_path()
+    if not path.is_file():
+        return []
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        try:
+            rows = connection.execute(
+                "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
+                "status, status_reason, chunk_count, created_at, updated_at, "
+                "indexed_at FROM grove__files WHERE status = 'pending' "
+                "ORDER BY created_at ASC, file_id ASC"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise GroveError("internal", f"cannot read pending files: {exc}") from exc
+        except sqlite3.Error as exc:
+            raise GroveError("internal", f"cannot read pending files: {exc}") from exc
+    finally:
+        connection.close()
+    return [_file_record_from_row(row) for row in rows]
+
+
+def recover_interrupted_files(updated_at: str) -> int:
+    """Put rows interrupted in ``indexing`` back to ``pending`` for retry.
+
+    The database is the queue, so a worker restart recovers by re-claiming
+    unfinished rows. Indexing is idempotent after the runner cleans partial
+    legs before re-indexing.
+    """
+    path = index_db_path()
+    if not path.is_file():
+        return 0
+    with _write_transaction() as connection:
+        if not _table_exists(connection, "grove__files"):
+            return 0
+        cursor = connection.execute(
+            "UPDATE grove__files SET status = 'pending', status_reason = NULL, "
+            "updated_at = ? WHERE status = 'indexing'",
+            (updated_at,),
+        )
+        return cursor.rowcount
+
+
+def chunk_count_for_file(kb_id: str, file_id: str) -> int:
+    """Retrievable chunk count recorded in the kb's relation ledger."""
+    if not kb_id.isalnum():
+        return 0
+    path = index_db_path()
+    if not path.is_file():
+        return 0
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return _file_chunk_count(connection, kb_id, file_id)
+    except sqlite3.Error:
+        return 0
+    finally:
+        connection.close()
 
 
 # --- managed tokens -------------------------------------------------------

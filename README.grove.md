@@ -145,6 +145,11 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 
 知识库的创建/删除是异步的：接受请求后由 API 进程内置的 worker 线程完成建表/存储就绪与
 拆除（数据库里的 `grove_provisioning` / `grove_deleting` 标记就是队列，重启自动恢复，幂等可重入）。
+文档上传同样异步：`POST /kbs/{kb_id}/files` 落原文并写一条 `grove__files`（`pending`）后
+返回 `202`，worker 按库串行领取（`pending → indexing → ready | failed`）并调用既有索引流水线。
+进程重启时，残留的 `indexing` 行回退为 `pending` 重试（不是标 `failed`）；索引失败才置
+`failed` + `status_reason`，需删除后重传。worker 只依赖数据库与存储路径，不依赖 Gradio/UI
+进程内存，`GROVE_SERVE=api` 与 `all` 均可用。
 `GROVE_KB_WORKER=false` 可关闭该线程；`GROVE_KB_WORKER_POLL_SECONDS` 调轮询间隔（默认 2 秒）。
 
 镜像自带 `HEALTHCHECK`（`scripts/grove_healthcheck.py`），分别报告 sidecar、模型、reranker
@@ -185,6 +190,10 @@ API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、
 | `GET /kbs/{kb_id}`                        | 描述对象（`KbDescriptor`）   | `ETag` + `If-None-Match` → 304；`version` 是计数器                                                  |
 | `POST /kbs/{kb_id}/search`                | 检索 → `RetrievedChunk` 列表 | 走 `SemanticaRetrievalPipeline`                                                                     |
 | `POST /kbs/{kb_id}/chat`                  | 检索 + 生成 + 引文           | 需 `GROVE_CHAT_*`；未配置时 503 点名缺哪些变量                                                      |
+| `GET /kbs/{kb_id}/files`                  | 文件列表（`FileList`）       | `reader+`；游标分页；`deleting` 的库回 404                                                          |
+| `POST /kbs/{kb_id}/files`                 | 上传文档（`multipart`）      | `writer+`；`202` + `Location`/`Retry-After`；超限 413、类型不支持 415、库未就绪 503/404             |
+| `GET /kbs/{kb_id}/files/{file_id}`        | 单文件索引状态               | `reader+`；`status`/`status_reason`/`chunk_count` 轮询对象                                          |
+| `DELETE /kbs/{kb_id}/files/{file_id}`     | 同步删除文档                 | `writer+`；`204`（清 source/docstore/向量/图腿）；重复删 404                                        |
 | `GET /kbs/{kb_id}/ontology/versions`      | 本体版本列表                 | 当前存储的本体就是唯一版本（内容寻址）                                                              |
 | `GET /kbs/{kb_id}/ontology/versions/{id}` | 本体定义（`format=`）        | 默认 `turtle`。`json`/`turtle` **总是**可用；`rdfxml`/`json-ld` 需 rdflib，缺失时不列出且请求回 406 |
 
@@ -193,8 +202,9 @@ API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、
 本文只写部署侧。
 
 > **契约版本提示**：`grove-openapi.yaml` 已升级为 **v2**（21 个 operation，新增角色化 token、知识库/文档写端点与本体写入；
-> 设计见 [docs/API_V2_DESIGN.md](docs/API_V2_DESIGN.md)）。当前服务端实现仍是 v1 只读契约；
-> `scripts/check_grove_api_schema.py --structure-only` 校验 spec 结构，默认比对在实现追上之前预期非 0。
+> 设计见 [docs/API_V2_DESIGN.md](docs/API_V2_DESIGN.md)）。服务端已实现 token/KB 管理与文档端点；
+> 仅 `PUT /kbs/{kb_id}/ontology`（Stage 4）待实现，因此 `scripts/check_grove_api_schema.py` 默认比对
+> 目前只剩这 1 个 operation（schema 差异 0）。
 
 ### 鉴权与凭证
 
@@ -219,6 +229,16 @@ token 带 `kb_ids` 作用域；作用域外的库返回 **404 而非 403**，避
 自测覆盖：鉴权 401、越权 404、`ETag`→304、请求校验 400、`kb_version_stale` 409、
 `kb_rebuilding` / `kb_not_ready` 503（真的写 `grove_rebuilding` 与空库触发）、本体 turtle
 导出 3 个类不塌陷 + rdflib 往返、`version` 计数器稳定与推进。
+
+### 文件表与旧文档回填
+
+文档端点的元数据与状态机放在与 `ktem__index` 同库的 `grove__files` 表（列：`file_id`, `kb_id`,
+`file_name`, `content_type`, `size_bytes`, `status`, `status_reason`, `chunk_count`,
+`created_at`, `updated_at`, `indexed_at`），`doc_count` 改为该表的 `COUNT(*)`（全状态计入）。
+既有库里由 UI 或 `scripts/grove_seed_demo.py` 索引的文档没有 `grove__files` 行：API 启动时以及
+首次查询某 kb 文件/描述时会从 `index__{kb}__source` 回填缺失行（`file_id`/`file_name`/`size` 取自
+source，`status=ready`，`chunk_count` 取 `index__{kb}__index` 的去重 target_id 数），按 `file_id`
+去重，重复触发不会重复插入；`grove_seed_demo.py` 无需改动。
 
 ### 状态与版本的真实来源
 

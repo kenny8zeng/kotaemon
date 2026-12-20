@@ -2218,6 +2218,12 @@ class _RecordingRunner:
             raise self.delete_error
         self.deleted.append(str(row.kb_id))
 
+    def index_file(self, row, file_record) -> int:
+        return 0
+
+    def delete_file(self, row, file_record) -> None:
+        return None
+
 
 @pytest.fixture
 def kb_store_db(tmp_path, monkeypatch) -> Path:
@@ -2827,3 +2833,576 @@ def test_kb_worker_settings_default_to_enabled_with_env_override(monkeypatch):
     disabled = GroveApiSettings.from_env()
     assert disabled.kb_worker_enabled is False
     assert disabled.kb_worker_poll_seconds == 7
+
+
+# ---------------------------------------------------------------------------
+# document management + upload + async indexing (API-V2 Stage 3)
+# ---------------------------------------------------------------------------
+
+
+class _FileRunner(_RecordingRunner):
+    """Runner double adding the two file-queue operations to lifecycle ones."""
+
+    def __init__(self):
+        super().__init__()
+        self.indexed: list[tuple[str, Any, bool, bytes | None]] = []
+        self.index_attempts = 0
+        self.deleted_files: list[tuple[str, str]] = []
+        self.index_result = 3
+        self.index_error: Exception | None = None
+        self.delete_file_error: Exception | None = None
+
+    def index_file(self, row, file_record) -> int:
+        from ktem.api.worker import upload_path
+
+        self.index_attempts += 1
+        if self.index_error is not None:
+            raise self.index_error
+        path = upload_path(str(row.kb_id), file_record.file_id, file_record.file_name)
+        data = path.read_bytes() if path.exists() else None
+        self.indexed.append((str(row.kb_id), file_record, path.exists(), data))
+        return self.index_result
+
+    def delete_file(self, row, file_record) -> None:
+        if self.delete_file_error is not None:
+            raise self.delete_file_error
+        self.deleted_files.append((str(row.kb_id), file_record.file_id))
+
+
+@pytest.fixture
+def file_env(kb_store_db, tmp_path, monkeypatch):
+    """Real service against a temp DB and temp storage, with legs stubbed ready."""
+    from ktem.api.index_store import VectorLegFacts
+    from theflow.settings import settings as flowsettings
+
+    monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path / "user_data"))
+    monkeypatch.setattr(
+        flowsettings,
+        "KH_FILESTORAGE_PATH",
+        str(tmp_path / "user_data" / "files"),
+    )
+
+    def _faiss_facts(path):
+        collection = path.name.split("--", 1)[0]
+        return VectorLegFacts(
+            backend="faiss",
+            endpoint=None,
+            collection=collection,
+            dimension=512,
+            distance="cosine",
+            point_count=4,
+            graph_name=collection,
+        )
+
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", _faiss_facts)
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", lambda *a, **k: None
+    )
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 4)
+    monkeypatch.setattr(
+        "ktem.api.descriptor._source_timestamps", lambda kb_id: (None, None)
+    )
+
+    def build(
+        kb_scope: tuple[str, ...] = (),
+        max_upload_bytes: int = 1024 * 1024,
+        embedding_dimension: int | None = 512,
+    ):
+        settings = GroveApiSettings(
+            api_key=API_KEY,
+            kb_scope=kb_scope,
+            vector_backend="faiss",
+            embedding_dimension=embedding_dimension,
+            max_upload_bytes=max_upload_bytes,
+            kb_worker_enabled=False,
+            validate_responses=True,
+        )
+        service = KnowledgeBaseService(settings)
+        runner = _FileRunner()
+        service.worker.runner = runner
+        client = TestClient(create_app(settings, service, validate_responses=True))
+        return client, service, runner, settings
+
+    return build
+
+
+def _insert_kb_row(kb_store_db: Path, kb_id: str, config: dict | None = None) -> None:
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "INSERT INTO ktem__index (id, name, index_type, config) VALUES (?, ?, ?, ?)",
+        (
+            int(kb_id),
+            f"知识库 {kb_id}",
+            "ktem.index.file.semantica.SemanticaFileIndex",
+            json.dumps(config or {}),
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+
+def _upload_files(
+    name="示例文档.md", data=b"# title\n\nbody", content_type="text/markdown"
+):
+    if content_type is None:
+        return {"file": (name, data)}
+    return {"file": (name, data, content_type)}
+
+
+def _grove_file_rows(kb_store_db: Path) -> list[tuple]:
+    connection = sqlite3.connect(kb_store_db)
+    try:
+        try:
+            return connection.execute(
+                "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
+                "status, status_reason, chunk_count, created_at, updated_at, "
+                "indexed_at FROM grove__files ORDER BY created_at, file_id"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    finally:
+        connection.close()
+
+
+def test_list_files_paginates_and_hides_out_of_scope(file_env, kb_store_db):
+    from ktem.api.index_store import create_file_record
+
+    _insert_kb_row(kb_store_db, "2")
+    _insert_kb_row(kb_store_db, "5")
+    for index in range(3):
+        create_file_record(
+            file_id=f"file-{index}",
+            kb_id="2",
+            file_name=f"文档{index}.md",
+            content_type="text/markdown",
+            size_bytes=10 + index,
+            created_at=f"2026-12-1{index}T09:00:00+08:00",
+        )
+    create_file_record(
+        file_id="other-file",
+        kb_id="5",
+        file_name="elsewhere.md",
+        content_type="text/markdown",
+        size_bytes=4,
+        created_at="2026-12-11T09:00:00+08:00",
+    )
+    client, _, _, _ = file_env(kb_scope=("2",))
+
+    first = client.get("/kbs/2/files?limit=2", headers=_auth())
+    assert first.status_code == 200
+    body = first.json()
+    assert validate_payload("FileList", body) == []
+    assert body["kb_id"] == "2"
+    assert [item["file_id"] for item in body["items"]] == ["file-0", "file-1"]
+    assert body["next_cursor"]
+
+    second = client.get(
+        f"/kbs/2/files?limit=2&cursor={body['next_cursor']}", headers=_auth()
+    )
+    assert second.status_code == 200
+    second_body = second.json()
+    assert [item["file_id"] for item in second_body["items"]] == ["file-2"]
+    assert second_body["next_cursor"] is None
+    assert validate_payload("FileObject", second_body["items"][0]) == []
+
+    out_of_scope = client.get("/kbs/5/files", headers=_auth())
+    absent = client.get("/kbs/999/files", headers=_auth())
+    assert out_of_scope.status_code == 404
+    assert absent.status_code == 404
+    assert out_of_scope.json()["error"]["message"] == absent.json()["error"]["message"]
+
+    malformed = client.get("/kbs/2/files?cursor=not-a-cursor", headers=_auth())
+    assert malformed.status_code == 400
+    assert malformed.json()["error"]["details"]["field"] == "cursor"
+
+
+def test_upload_requires_writer_and_checks_scope_before_role(file_env, kb_store_db):
+    _insert_kb_row(kb_store_db, "2")
+    _insert_kb_row(kb_store_db, "5")
+    client, _, _, _ = file_env(kb_scope=())
+    issued = client.post(
+        "/auth/tokens",
+        headers=_auth(),
+        json={"name": "客服只读", "role": "reader", "kb_ids": ["2"]},
+    )
+    assert issued.status_code == 201
+    reader_token = issued.json()["token"]
+
+    forbidden = client.post(
+        "/kbs/2/files", headers=_auth(reader_token), files=_upload_files()
+    )
+    assert forbidden.status_code == 403
+    assert forbidden.json()["error"]["code"] == "forbidden"
+
+    out_of_scope = client.post(
+        "/kbs/5/files", headers=_auth(reader_token), files=_upload_files()
+    )
+    assert out_of_scope.status_code == 404
+    assert out_of_scope.json()["error"]["code"] == "not_found"
+
+    out_of_scope_delete = client.delete(
+        "/kbs/5/files/any-file", headers=_auth(reader_token)
+    )
+    assert out_of_scope_delete.status_code == 404
+
+    reader_delete = client.delete("/kbs/2/files/any-file", headers=_auth(reader_token))
+    assert reader_delete.status_code == 403
+    assert _grove_file_rows(kb_store_db) == []
+
+
+def test_upload_202_then_worker_marks_ready_with_chunk_count(file_env, kb_store_db):
+    from ktem.api.worker import upload_path
+
+    _insert_kb_row(kb_store_db, "2")
+    client, service, runner, _ = file_env()
+
+    response = client.post("/kbs/2/files", headers=_auth(), files=_upload_files())
+    assert response.status_code == 202
+    accepted = response.json()
+    assert validate_payload("FileObject", accepted) == []
+    assert accepted["file_name"] == "示例文档.md"
+    assert accepted["content_type"] == "text/markdown"
+    assert accepted["size_bytes"] == len(b"# title\n\nbody")
+    assert accepted["status"] == "pending"
+    assert accepted["status_reason"] is None
+    assert accepted["chunk_count"] == 0
+    assert accepted["indexed_at"] is None
+    assert response.headers["Location"] == f"/kbs/2/files/{accepted['file_id']}"
+    assert response.headers["Retry-After"] == "2"
+
+    stored = upload_path("2", accepted["file_id"], "示例文档.md")
+    assert stored.is_file()
+    assert stored.read_bytes() == b"# title\n\nbody"
+
+    during = client.get(f"/kbs/2/files/{accepted['file_id']}", headers=_auth())
+    assert during.status_code == 200
+    assert during.json()["status"] == "pending"
+    assert validate_payload("FileObject", during.json()) == []
+
+    runner.index_result = 7
+    assert service.worker.run_once() == 1
+    assert len(runner.indexed) == 1
+    kb_id, record, existed, data = runner.indexed[0]
+    assert kb_id == "2"
+    assert record.file_id == accepted["file_id"]
+    assert existed is True
+    assert data == b"# title\n\nbody"
+
+    after = client.get(f"/kbs/2/files/{accepted['file_id']}", headers=_auth())
+    assert after.status_code == 200
+    ready = after.json()
+    assert ready["status"] == "ready"
+    assert ready["chunk_count"] == 7
+    assert ready["status_reason"] is None
+    assert ready["indexed_at"]
+    assert validate_payload("FileObject", ready) == []
+
+    listed = client.get("/kbs/2/files", headers=_auth()).json()
+    assert [item["file_id"] for item in listed["items"]] == [accepted["file_id"]]
+    descriptor = client.get("/kbs/2", headers=_auth()).json()
+    assert descriptor["doc_count"] == 1
+
+
+def test_failed_indexing_is_terminal_with_reason(file_env, kb_store_db):
+    _insert_kb_row(kb_store_db, "2")
+    client, service, runner, _ = file_env()
+    created = client.post("/kbs/2/files", headers=_auth(), files=_upload_files()).json()
+
+    runner.index_error = RuntimeError("no extractable text: image-only PDF")
+    assert service.worker.run_once() == 0
+
+    failed = client.get(f"/kbs/2/files/{created['file_id']}", headers=_auth()).json()
+    assert failed["status"] == "failed"
+    assert "no extractable text" in failed["status_reason"]
+    assert failed["chunk_count"] == 0
+    assert failed["indexed_at"] is None
+    assert validate_payload("FileObject", failed) == []
+
+    runner.index_error = None
+    assert service.worker.run_once() == 0
+    assert runner.index_attempts == 1
+    assert runner.indexed == []
+
+
+def test_upload_over_max_bytes_is_413_without_writing(file_env, kb_store_db):
+    _insert_kb_row(kb_store_db, "2")
+    client, _, _, _ = file_env(max_upload_bytes=10)
+
+    response = client.post(
+        "/kbs/2/files",
+        headers=_auth(),
+        files=_upload_files("big.md", b"12345678901", "text/markdown"),
+    )
+
+    assert response.status_code == 413
+    error = response.json()["error"]
+    assert error["code"] == "payload_too_large"
+    assert error["details"]["max_bytes"] == 10
+    assert _grove_file_rows(kb_store_db) == []
+
+
+def test_upload_unsupported_media_type_is_415_before_storage(file_env, kb_store_db):
+    _insert_kb_row(kb_store_db, "2")
+    client, _, _, _ = file_env()
+
+    by_suffix = client.post(
+        "/kbs/2/files",
+        headers=_auth(),
+        files=_upload_files("malware.exe", b"MZ", "application/octet-stream"),
+    )
+    assert by_suffix.status_code == 415
+    error = by_suffix.json()["error"]
+    assert error["code"] == "unsupported_media_type"
+    assert error["details"]["content_type"] == "application/octet-stream"
+
+    by_mismatch = client.post(
+        "/kbs/2/files",
+        headers=_auth(),
+        files=_upload_files("notes.md", b"# hi", "image/png"),
+    )
+    assert by_mismatch.status_code == 415
+    assert by_mismatch.json()["error"]["details"]["content_type"] == "image/png"
+    assert _grove_file_rows(kb_store_db) == []
+
+
+def test_upload_state_gates_answer_503_and_404(file_env, kb_store_db, monkeypatch):
+    _insert_kb_row(kb_store_db, "10", {"grove_provisioning": True})
+    _insert_kb_row(kb_store_db, "11", {"grove_rebuilding": True})
+    _insert_kb_row(kb_store_db, "12", {"grove_deleting": True})
+    _insert_kb_row(kb_store_db, "13")
+    client, _, _, _ = file_env()
+
+    provisioning = client.post("/kbs/10/files", headers=_auth(), files=_upload_files())
+    assert provisioning.status_code == 503
+    assert provisioning.json()["error"]["code"] == "kb_not_ready"
+    assert provisioning.headers["Retry-After"] == "2"
+
+    rebuilding = client.post("/kbs/11/files", headers=_auth(), files=_upload_files())
+    assert rebuilding.status_code == 503
+    assert rebuilding.json()["error"]["code"] == "kb_rebuilding"
+    assert rebuilding.headers["Retry-After"] == "60"
+
+    deleting = client.post("/kbs/12/files", headers=_auth(), files=_upload_files())
+    assert deleting.status_code == 404
+    assert deleting.json()["error"]["code"] == "not_found"
+
+    # Recently-created empty kb: provisioning is cleared, but no vector leg ->
+    # degraded and the write gate answers kb_not_ready.
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", lambda path: None)
+    no_vectors = client.post("/kbs/13/files", headers=_auth(), files=_upload_files())
+    assert no_vectors.status_code == 503
+    assert no_vectors.json()["error"]["code"] == "kb_not_ready"
+
+
+def test_upload_migration_pending_is_kb_not_ready(file_env, kb_store_db, monkeypatch):
+    from ktem.api.index_store import VectorLegFacts
+
+    _insert_kb_row(kb_store_db, "2")
+    client, _, _, _ = file_env(embedding_dimension=512)
+    monkeypatch.setattr(
+        "ktem.api.descriptor.faiss_store_facts",
+        lambda path: VectorLegFacts(
+            backend="faiss",
+            endpoint=None,
+            collection=path.name,
+            dimension=256,
+            distance="cosine",
+            point_count=4,
+            graph_name=path.name,
+        ),
+    )
+
+    response = client.post("/kbs/2/files", headers=_auth(), files=_upload_files())
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "kb_not_ready"
+
+
+def test_delete_file_is_synchronous_204_and_repeat_is_404(file_env, kb_store_db):
+    from ktem.api.worker import upload_path
+
+    _insert_kb_row(kb_store_db, "2")
+    client, service, runner, _ = file_env()
+    created = client.post("/kbs/2/files", headers=_auth(), files=_upload_files()).json()
+    stored = upload_path("2", created["file_id"], created["file_name"])
+    assert stored.is_file()
+
+    deleted = client.delete(f"/kbs/2/files/{created['file_id']}", headers=_auth())
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+    assert runner.deleted_files == [("2", created["file_id"])]
+    assert not stored.exists()
+    assert _grove_file_rows(kb_store_db) == []
+    assert (
+        client.get(f"/kbs/2/files/{created['file_id']}", headers=_auth()).status_code
+        == 404
+    )
+    assert (
+        client.delete(f"/kbs/2/files/{created['file_id']}", headers=_auth()).status_code
+        == 404
+    )
+    assert (
+        client.delete("/kbs/2/files/missing-file", headers=_auth()).status_code == 404
+    )
+
+    # Ready file deletion after a worker pass follows the same path.
+    service.worker.runner.delete_file_error = None
+    second = client.post(
+        "/kbs/2/files", headers=_auth(), files=_upload_files("b.md", b"second")
+    ).json()
+    assert service.worker.run_once() == 1
+    assert (
+        client.delete(f"/kbs/2/files/{second['file_id']}", headers=_auth()).status_code
+        == 204
+    )
+    assert ("2", second["file_id"]) in runner.deleted_files
+
+
+def test_backfill_grove_files_from_sources_is_idempotent(file_env, kb_store_db):
+    _insert_kb_row(kb_store_db, "2")
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "CREATE TABLE index__2__source (id VARCHAR PRIMARY KEY, name VARCHAR, "
+        "path VARCHAR, size INTEGER, date_created DATETIME, user VARCHAR, note JSON)"
+    )
+    connection.executemany(
+        "INSERT INTO index__2__source (id, name, path, size, date_created) "
+        "VALUES (?, ?, ?, ?, ?)",
+        [
+            ("legacy-1", "旧文档一.md", "hash1", 100, "2026-12-01 09:00:00"),
+            ("legacy-2", "旧文档二.pdf", "hash2", 200, "2026-12-02 09:00:00"),
+        ],
+    )
+    connection.execute(
+        "CREATE TABLE index__2__index (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "source_id VARCHAR, target_id VARCHAR, relation_type VARCHAR, user VARCHAR)"
+    )
+    connection.executemany(
+        "INSERT INTO index__2__index (source_id, target_id, relation_type) "
+        "VALUES (?, ?, ?)",
+        [
+            ("legacy-1", "chunk-1", "vector"),
+            ("legacy-1", "chunk-1", "document"),
+            ("legacy-1", "chunk-2", "vector"),
+            ("legacy-2", "chunk-3", "document"),
+        ],
+    )
+    connection.commit()
+    connection.close()
+    client, _, _, _ = file_env()
+
+    first = client.get("/kbs/2/files", headers=_auth())
+    assert first.status_code == 200
+    items = first.json()["items"]
+    assert validate_payload("FileList", first.json()) == []
+    assert [item["file_id"] for item in items] == ["legacy-1", "legacy-2"]
+    assert [item["status"] for item in items] == ["ready", "ready"]
+    assert [item["chunk_count"] for item in items] == [2, 1]
+    assert [item["file_name"] for item in items] == ["旧文档一.md", "旧文档二.pdf"]
+    assert [item["size_bytes"] for item in items] == [100, 200]
+
+    # A pending API upload adds a third row; doc_count counts every status and
+    # a second read/backfill pass must not duplicate the legacy rows.
+    uploaded = client.post(
+        "/kbs/2/files", headers=_auth(), files=_upload_files("新文档.md", b"new")
+    )
+    assert uploaded.status_code == 202
+    again = client.get("/kbs/2/files", headers=_auth()).json()
+    assert len(again["items"]) == 3
+    assert client.get("/kbs/2", headers=_auth()).json()["doc_count"] == 3
+    rows = _grove_file_rows(kb_store_db)
+    assert len(rows) == 3
+    assert len({row[0] for row in rows}) == 3
+
+    # Deleting a backfilled legacy file also drops its source row so the next
+    # read's backfill cannot resurrect it.
+    deleted = client.delete("/kbs/2/files/legacy-1", headers=_auth())
+    assert deleted.status_code == 204
+    remaining = client.get("/kbs/2/files", headers=_auth()).json()["items"]
+    assert [item["file_id"] for item in remaining] == [
+        "legacy-2",
+        uploaded.json()["file_id"],
+    ]
+    assert client.get("/kbs/2/files/legacy-1", headers=_auth()).status_code == 404
+
+
+def test_file_worker_recovers_interrupted_indexing(kb_store_db, tmp_path):
+    from ktem.api.index_store import create_file_record
+
+    _insert_kb_row(kb_store_db, "2")
+    settings = GroveApiSettings(
+        api_key=API_KEY, vector_backend="faiss", kb_worker_enabled=False
+    )
+    created = create_file_record(
+        file_id="interrupted-file",
+        kb_id="2",
+        file_name="doc.md",
+        content_type="text/markdown",
+        size_bytes=3,
+        created_at="2026-12-11T09:00:00+08:00",
+    )
+    # Simulate a crash after the row was claimed for indexing.
+    from ktem.api.index_store import claim_pending_file
+
+    assert claim_pending_file(created.file_id, "2026-12-11T09:00:01+08:00")
+    connection = sqlite3.connect(kb_store_db)
+    assert (
+        connection.execute(
+            "SELECT status FROM grove__files WHERE file_id = ?",
+            (created.file_id,),
+        ).fetchone()[0]
+        == "indexing"
+    )
+    connection.close()
+
+    runner = _FileRunner()
+    runner.index_result = 4
+    worker = KbWorker(settings, runner=runner, poll_seconds=0.1)
+
+    assert worker.run_once() == 1
+    assert len(runner.indexed) == 1
+    row = (
+        sqlite3.connect(kb_store_db)
+        .execute(
+            "SELECT status, chunk_count, indexed_at FROM grove__files "
+            "WHERE file_id = ?",
+            (created.file_id,),
+        )
+        .fetchone()
+    )
+    assert row[0] == "ready"
+    assert row[1] == 4
+    assert row[2]
+
+
+def test_file_worker_recovers_interrupted_indexing_on_startup_once(
+    kb_store_db,
+):
+    from ktem.api.index_store import create_file_record, recover_interrupted_files
+
+    _insert_kb_row(kb_store_db, "2")
+    created = create_file_record(
+        file_id="interrupted-2",
+        kb_id="2",
+        file_name="doc.md",
+        content_type="text/markdown",
+        size_bytes=3,
+        created_at="2026-12-11T09:00:00+08:00",
+    )
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "UPDATE grove__files SET status = 'indexing' WHERE file_id = ?",
+        (created.file_id,),
+    )
+    connection.commit()
+    connection.close()
+
+    assert recover_interrupted_files("2026-12-11T10:00:00+08:00") == 1
+    row = (
+        sqlite3.connect(kb_store_db)
+        .execute(
+            "SELECT status, updated_at FROM grove__files WHERE file_id = ?",
+            (created.file_id,),
+        )
+        .fetchone()
+    )
+    assert row == ("pending", "2026-12-11T10:00:00+08:00")

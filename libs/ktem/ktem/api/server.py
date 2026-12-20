@@ -19,6 +19,7 @@ import logging
 import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -27,11 +28,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from .config import GroveApiSettings, GroveConfigError
 from .errors import GroveError, error_response, new_request_id
+from .index_store import backfill_all_files
 from .schema import FieldProblem, validate_payload
 from .service import (
     ASYNC_RETRY_AFTER,
     Identity,
     KnowledgeBaseService,
+    UploadedFile,
     authorize,
     require_role,
     require_unscoped_admin,
@@ -63,6 +66,11 @@ PUBLIC_PATHS = frozenset(
 MAX_REQUEST_BYTES = 64 * 1024
 
 DESCRIPTOR_CACHE_CONTROL = "private, must-revalidate"
+
+#: Allowance for multipart boundaries and part headers on top of the file size
+#: limit, bounding the whole request stream without rejecting a legal file at
+#: exactly ``GROVE_MAX_UPLOAD_BYTES``.
+MAX_MULTIPART_OVERHEAD = 1024 * 1024
 
 
 def contract_path() -> Path:
@@ -124,6 +132,15 @@ def create_app(
         drive the queue synchronously call ``service.worker.run_once()`` with an
         injected runner instead.
         """
+        try:
+            backfilled = backfill_all_files()
+            if backfilled:
+                logger.info(
+                    "backfilled %d legacy document row(s) into grove__files",
+                    backfilled,
+                )
+        except Exception as exc:  # noqa: BLE001 - first query retries backfill
+            logger.warning("cannot backfill grove__files at startup: %s", exc)
         worker = getattr(service, "worker", None)
         if settings.kb_worker_enabled and worker is not None:
             worker.start()
@@ -264,6 +281,48 @@ def create_app(
         response.headers["Location"] = f"/kbs/{kb_id}"
         response.headers["Retry-After"] = str(ASYNC_RETRY_AFTER)
         return response
+
+    @app.get("/kbs/{kb_id}/files")
+    def list_knowledge_base_files(
+        kb_id: str,
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        cursor: str | None = Query(default=None),
+    ) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="reader")
+        body = service.list_files(kb_id, limit=limit, cursor=cursor, identity=identity)
+        return respond("FileList", body, f"GET /kbs/{kb_id}/files")
+
+    @app.post("/kbs/{kb_id}/files")
+    async def upload_knowledge_base_file(kb_id: str, request: Request) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="writer")
+        upload = await _read_upload(request, settings.max_upload_bytes)
+        payload = service.upload_file(kb_id, upload, identity=identity)
+        response = respond("FileObject", payload, f"POST /kbs/{kb_id}/files")
+        response.status_code = 202
+        response.headers["Location"] = f"/kbs/{kb_id}/files/{payload['file_id']}"
+        response.headers["Retry-After"] = str(ASYNC_RETRY_AFTER)
+        return response
+
+    @app.get("/kbs/{kb_id}/files/{file_id}")
+    def get_knowledge_base_file(
+        kb_id: str, file_id: str, request: Request
+    ) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="reader")
+        payload = service.get_file(kb_id, file_id, identity=identity)
+        return respond("FileObject", payload, f"GET /kbs/{kb_id}/files/{file_id}")
+
+    @app.delete("/kbs/{kb_id}/files/{file_id}")
+    def delete_knowledge_base_file(
+        kb_id: str, file_id: str, request: Request
+    ) -> Response:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="writer")
+        service.delete_file(kb_id, file_id, identity=identity)
+        return Response(status_code=204)
 
     @app.post("/kbs/{kb_id}/search")
     async def search_knowledge_base(kb_id: str, request: Request) -> JSONResponse:
@@ -452,6 +511,179 @@ async def _json_body(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise GroveError("invalid_request", "request body must be a JSON object")
     return body
+
+
+@dataclass
+class _MultipartFilePart:
+    """The one ``file`` part accumulated from a multipart upload."""
+
+    name: str | None = None
+    file_name: str | None = None
+    content_type: str | None = None
+    data: bytearray = field(default_factory=bytearray)
+
+
+def _decode_part(value: bytes, charset: str = "utf-8") -> str:
+    try:
+        return value.decode(charset)
+    except (UnicodeDecodeError, LookupError):
+        return value.decode("latin-1")
+
+
+async def _read_upload(request: Request, max_bytes: int) -> UploadedFile:
+    """Stream one multipart/form-data upload with a hard byte ceiling.
+
+    The contract's upload is always a single ``file`` part under the field name
+    ``file``. Reading the stream instead of ``await request.form()`` lets an
+    oversized upload answer ``413`` as soon as the file part crosses the limit,
+    before anything is written to disk; the bytes are buffered in memory only
+    up to that limit.
+    """
+    import multipart
+    from multipart.multipart import parse_options_header
+
+    content_type_header = request.headers.get("content-type", "")
+    if not content_type_header.lower().startswith("multipart/form-data"):
+        raise GroveError(
+            "invalid_request",
+            "request body must be multipart/form-data with a `file` part",
+            details={"field": "file"},
+        )
+    _, params = parse_options_header(content_type_header)
+    boundary = params.get(b"boundary")
+    if not boundary:
+        raise GroveError(
+            "invalid_request",
+            "multipart/form-data boundary is missing",
+            details={"field": "file"},
+        )
+    charset = _decode_part(params.get(b"charset", b"utf-8")) or "utf-8"
+    parts: list[_MultipartFilePart] = []
+    state: dict[str, Any] = {
+        "part": _MultipartFilePart(),
+        "headers": {},
+        "header_name": bytearray(),
+        "header_value": bytearray(),
+        "file_bytes": 0,
+    }
+
+    def current() -> _MultipartFilePart:
+        return state["part"]
+
+    def on_part_begin() -> None:
+        state["part"] = _MultipartFilePart()
+        state["headers"] = {}
+        state["header_name"] = bytearray()
+        state["header_value"] = bytearray()
+
+    def on_header_field(data: bytes, start: int, end: int) -> None:
+        state["header_name"].extend(data[start:end])
+
+    def on_header_value(data: bytes, start: int, end: int) -> None:
+        state["header_value"].extend(data[start:end])
+
+    def on_header_end() -> None:
+        state["headers"][bytes(state["header_name"]).lower()] = bytes(
+            state["header_value"]
+        )
+        state["header_name"] = bytearray()
+        state["header_value"] = bytearray()
+
+    def on_headers_finished() -> None:
+        headers: dict[bytes, bytes] = state["headers"]
+        disposition = headers.get(b"content-disposition", b"")
+        _, options = parse_options_header(disposition)
+        part = current()
+        if b"name" in options:
+            part.name = _decode_part(options[b"name"], charset)
+        if b"filename" in options:
+            part.file_name = _decode_part(options[b"filename"], charset)
+        if b"content-type" in headers:
+            part.content_type = _decode_part(headers[b"content-type"], charset)
+
+    def on_part_data(data: bytes, start: int, end: int) -> None:
+        part = current()
+        chunk = data[start:end]
+        if part.file_name is not None:
+            state["file_bytes"] += len(chunk)
+            if state["file_bytes"] > max_bytes:
+                raise GroveError(
+                    "payload_too_large",
+                    f"upload exceeds the {max_bytes}-byte deployment limit",
+                    details={"max_bytes": max_bytes},
+                )
+            part.data.extend(chunk)
+
+    def on_part_end() -> None:
+        parts.append(current())
+
+    def on_end() -> None:
+        return None
+
+    parser = multipart.MultipartParser(
+        boundary,
+        {
+            "on_part_begin": on_part_begin,
+            "on_part_data": on_part_data,
+            "on_part_end": on_part_end,
+            "on_header_field": on_header_field,
+            "on_header_value": on_header_value,
+            "on_header_end": on_header_end,
+            "on_headers_finished": on_headers_finished,
+            "on_end": on_end,
+        },
+    )
+    total = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes + MAX_MULTIPART_OVERHEAD:
+                raise GroveError(
+                    "payload_too_large",
+                    f"upload exceeds the {max_bytes}-byte deployment limit",
+                    details={"max_bytes": max_bytes},
+                )
+            parser.write(chunk)
+        parser.finalize()
+    except GroveError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - malformed multipart is a 400
+        raise GroveError(
+            "invalid_request",
+            f"request body is not valid multipart/form-data: {exc}",
+            details={"field": "file"},
+        ) from exc
+
+    if len(parts) != 1:
+        field_name = next(
+            (part.name for part in parts if part.name and part.name != "file"),
+            "file",
+        )
+        raise GroveError(
+            "invalid_request",
+            "upload must contain exactly one `file` part",
+            details={"field": field_name},
+        )
+    part = parts[0]
+    if part.name != "file":
+        raise GroveError(
+            "invalid_request",
+            "upload must use the field name `file`",
+            details={"field": part.name or "file"},
+        )
+    if not part.file_name:
+        raise GroveError(
+            "invalid_request",
+            "the `file` part must carry a filename",
+            details={"field": "file"},
+        )
+    return UploadedFile(
+        file_name=part.file_name,
+        content_type=part.content_type,
+        data=bytes(part.data),
+    )
 
 
 def _require_schema(schema_name: str, body: dict[str, Any], label: str) -> None:

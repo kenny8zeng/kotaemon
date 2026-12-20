@@ -21,11 +21,15 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 import re
 import secrets
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
+from pathlib import Path
 from typing import Any
 
 from . import ontology as ontology_serializer
@@ -49,27 +53,34 @@ from .index_store import (
     CONFIG_PROVISIONING,
     CONFIG_UPDATED_AT,
     SEMANTICA_INDEX_TYPE,
+    FileRecord,
     IndexRow,
+    create_file_record,
     create_index_row,
     create_token_record,
+    delete_file_record,
     delete_token_record,
     find_token_by_hash,
+    get_file_record,
     hash_token,
     index_db_path,
+    list_file_records,
     list_index_rows,
     list_token_records,
     load_index_row,
     mark_kb_deleting,
+    purge_file_source_rows,
     stored_ontology,
     update_index_metadata,
 )
 from .schema import validate_payload
-from .worker import KbWorker
+from .worker import KbWorker, remove_upload_dir, upload_path
 
 __all__ = [
     "KnowledgeBaseService",
     "Evidence",
     "Identity",
+    "UploadedFile",
     "BOOTSTRAP_ID",
     "ROLE_RANK",
     "authorize",
@@ -179,6 +190,15 @@ class Identity:
             "kb_ids": None if self.kb_ids is None else list(self.kb_ids),
             "bootstrap": self.bootstrap,
         }
+
+
+@dataclass(frozen=True)
+class UploadedFile:
+    """One parsed multipart ``file`` part handed to the service."""
+
+    file_name: str
+    content_type: str | None
+    data: bytes
 
 
 def require_role(identity: Identity, minimum: str) -> None:
@@ -557,6 +577,118 @@ class KnowledgeBaseService:
             mark_kb_deleting(row.kb_id, _now_iso())
         self.worker.wake()
         return {"kb_id": row.kb_id, "state": "deleting"}
+
+    # --- files ------------------------------------------------------------
+
+    def _file_write_gate(
+        self, kb_id: str, identity: Identity | None = None
+    ) -> Descriptor:
+        """Scope (404) -> writer role (403) -> kb existence/state gates."""
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="writer")
+        descriptor = self.descriptor(kb_id, ident)
+        retrieval_gate(descriptor, self.settings)
+        return descriptor
+
+    def upload_file(
+        self,
+        kb_id: str,
+        upload: UploadedFile,
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """``POST /kbs/{kb_id}/files``: accept one document for async indexing."""
+        descriptor = self._file_write_gate(kb_id, identity)
+        row = descriptor.index
+        file_name = _validated_upload_file_name(upload.file_name)
+        content_type = _normalized_content_type(upload.content_type)
+        _validate_upload_media(file_name, content_type)
+        file_id = str(uuid.uuid4())
+        path = upload_path(str(row.kb_id), file_id, file_name)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(upload.data)
+        except OSError as exc:
+            remove_upload_dir(str(row.kb_id), file_id)
+            raise GroveError(
+                "upstream_unavailable",
+                f"cannot store uploaded file: {exc}",
+                retry_after_seconds=STORAGE_RETRY_AFTER,
+            ) from exc
+        try:
+            record = create_file_record(
+                file_id=file_id,
+                kb_id=str(row.kb_id),
+                file_name=file_name,
+                content_type=content_type,
+                size_bytes=len(upload.data),
+                created_at=_now_iso(),
+            )
+        except Exception:
+            remove_upload_dir(str(row.kb_id), file_id)
+            raise
+        self.worker.wake()
+        return _file_object(record)
+
+    def list_files(
+        self,
+        kb_id: str,
+        limit: int,
+        cursor: str | None,
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """``GET /kbs/{kb_id}/files``: a page of file resources, oldest first."""
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="reader")
+        row = self.require_row(kb_id, ident)
+        if bool(row.config.get(CONFIG_DELETING)):
+            raise GroveError("not_found", "knowledge base not found")
+        offset = _decode_cursor(cursor)
+        records = list_file_records(str(row.kb_id), limit + 1, offset)
+        window = records[:limit]
+        next_cursor = _encode_cursor(offset + limit) if len(records) > limit else None
+        return {
+            "kb_id": str(row.kb_id),
+            "items": [_file_object(record) for record in window],
+            "next_cursor": next_cursor,
+        }
+
+    def get_file(
+        self, kb_id: str, file_id: str, identity: Identity | None = None
+    ) -> dict[str, Any]:
+        """``GET /kbs/{kb_id}/files/{file_id}``: one file's indexing status."""
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="reader")
+        row = self.require_row(kb_id, ident)
+        if bool(row.config.get(CONFIG_DELETING)):
+            raise GroveError("not_found", "knowledge base not found")
+        record = get_file_record(str(row.kb_id), file_id)
+        if record is None:
+            raise GroveError("not_found", "file not found")
+        return _file_object(record)
+
+    def delete_file(
+        self, kb_id: str, file_id: str, identity: Identity | None = None
+    ) -> None:
+        """``DELETE /kbs/{kb_id}/files/{file_id}``: synchronous bounded teardown."""
+        descriptor = self._file_write_gate(kb_id, identity)
+        row = descriptor.index
+        record = get_file_record(str(row.kb_id), file_id)
+        if record is None:
+            raise GroveError("not_found", "file not found")
+        try:
+            self.worker.runner.delete_file(row, record)
+        except GroveError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - storage failure is a 503
+            raise GroveError(
+                "upstream_unavailable",
+                f"cannot delete file {file_id}: {type(exc).__name__}: {exc}",
+                retry_after_seconds=STORAGE_RETRY_AFTER,
+            ) from exc
+        purge_file_source_rows(str(row.kb_id), file_id)
+        remove_upload_dir(str(row.kb_id), file_id)
+        delete_file_record(str(row.kb_id), file_id)
+        self.worker.wake()
 
     # --- POST /kbs/{kb_id}/search ----------------------------------------
 
@@ -1099,6 +1231,122 @@ class KnowledgeBaseService:
 
 
 # --- helpers --------------------------------------------------------------
+
+
+#: Used only when the loader module cannot be imported (e.g. a stripped test
+#: environment); the live whitelist is read from ktem's loader registry.
+_FALLBACK_UPLOAD_EXTENSIONS = (
+    ".doc",
+    ".docx",
+    ".html",
+    ".jpeg",
+    ".jpg",
+    ".md",
+    ".mhtml",
+    ".pdf",
+    ".png",
+    ".pptx",
+    ".tif",
+    ".tiff",
+    ".txt",
+    ".xls",
+    ".xlsx",
+)
+
+#: Non-guessable media types accepted for a few common loader suffixes.
+_EXTRA_MEDIA_TYPES = {
+    ".html": {"application/xhtml+xml", "text/plain"},
+    ".md": {"text/x-markdown", "text/plain"},
+    ".mhtml": {"multipart/related", "application/x-mimearchive", "text/html"},
+    ".txt": {"text/plain"},
+}
+
+
+@cache
+def _supported_upload_extensions() -> frozenset[str]:
+    """Tokenizer/loader suffix whitelist derived from ktem's file extractors."""
+    import importlib
+
+    try:
+        module = importlib.import_module("kotaemon.indices.ingests.files")
+        extractors = module.KH_DEFAULT_FILE_EXTRACTORS
+        return frozenset(str(ext).lower() for ext in extractors)
+    except Exception:  # noqa: BLE001 - keep the service importable/testable
+        return frozenset(_FALLBACK_UPLOAD_EXTENSIONS)
+
+
+@cache
+def _allowed_media_types(suffix: str) -> frozenset[str]:
+    allowed: set[str] = set()
+    guessed, _ = mimetypes.guess_type(f"upload{suffix}")
+    if guessed:
+        allowed.add(guessed.lower())
+    allowed.update(_EXTRA_MEDIA_TYPES.get(suffix, set()))
+    return frozenset(allowed)
+
+
+def _validated_upload_file_name(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise GroveError(
+            "invalid_request",
+            "the file part must carry a non-empty filename",
+            details={"field": "file"},
+        )
+    name = raw.replace("\\", "/").split("/")[-1]
+    if not name or name in (".", "..") or "\x00" in name:
+        raise GroveError(
+            "invalid_request",
+            "the upload filename is not usable",
+            details={"field": "file"},
+        )
+    return name
+
+
+def _normalized_content_type(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    base = raw.split(";", 1)[0].strip().lower()
+    return base or None
+
+
+def _validate_upload_media(file_name: str, content_type: str | None) -> None:
+    suffix = Path(file_name).suffix.lower()
+    supported = _supported_upload_extensions()
+    if suffix not in supported:
+        guessed, _ = mimetypes.guess_type(file_name)
+        raise GroveError(
+            "unsupported_media_type",
+            f"file type {suffix or '(no extension)'} is not supported; "
+            f"supported suffixes are {sorted(supported)}",
+            details={
+                "content_type": content_type or guessed or "application/octet-stream",
+                "file_name": file_name,
+            },
+        )
+    if content_type and content_type != "application/octet-stream":
+        allowed = _allowed_media_types(suffix)
+        if allowed and content_type not in allowed:
+            raise GroveError(
+                "unsupported_media_type",
+                f"content type {content_type!r} is not supported for {suffix}",
+                details={"content_type": content_type, "file_name": file_name},
+            )
+
+
+def _file_object(record: FileRecord) -> dict[str, Any]:
+    """The contract's ``FileObject`` projection of one ``grove__files`` row."""
+    return {
+        "file_id": record.file_id,
+        "file_name": record.file_name,
+        "content_type": record.content_type,
+        "size_bytes": record.size_bytes,
+        "status": record.status,
+        "status_reason": record.status_reason,
+        "chunk_count": record.chunk_count,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+        "indexed_at": record.indexed_at,
+    }
 
 
 def _validated_kb_name(raw: Any) -> str:

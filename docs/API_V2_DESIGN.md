@@ -280,6 +280,13 @@ ready / rebuilding / degraded → migration_pending → rebuilding → ready
 - `doc_count` = `SELECT COUNT(*) FROM grove__files WHERE kb_id = ?`。
 - 文件原文/分块仍归 kotaemon 既有 source/index 表（`index__{id}__source` 等）与向量/图腿；`grove__files` 是 API 侧的元数据与状态机，避免直接耦合 UI 表结构。
 - 权限：上传/删除（writer+）走写事务；列表/状态（reader+）只读；worker 只更新 `status*`/`chunk_count`/`indexed_at`。
+- **实现补充（Stage 3）**：`grove__files` 在首次上传或首次读时按需建表；`doc_count` 已切到它的
+  `COUNT(*)`。既有文档（例如 kb2 的 5 篇演示文档、UI 导入）在 API 启动和首次查询某 kb 时从
+  `index__{kb}__source` 回填缺失行（`file_id`/`file_name`/`size` 取 source，`status=ready`，
+  `chunk_count` 取 `index__{kb}__index` 中去重 `target_id` 数），按 `file_id` 去重、不重复插入；
+  `scripts/grove_seed_demo.py` 保持原样，不写 `grove__files`。上传原文暂存在
+  `<filestorage>/index_{kb_id}/uploads/{file_id}/{file_name}`，由 worker/删除清理；真实索引器复用
+  `SemanticaFileIndex`/`FileIndex` 与既有 pipeline，runner 可注入便于单测。
 
 ### 8.3 权限与路由
 
@@ -295,8 +302,8 @@ ready / rebuilding / degraded → migration_pending → rebuilding → ready
 
 1. `POST /files`：校验 kb 状态 → 校验 413/415 → 落原文 + `grove__files` 行（`pending`）→ 202。
 2. worker 循环：`UPDATE grove__files SET status='indexing' WHERE file_id=? AND status='pending'` 原子领取 → 调既有 `SemanticaFileIndex` 索引流水线（loader → chunk → embedding → 写向量腿/图腿/源表）→ 成功置 `ready` + `chunk_count` + `indexed_at`，失败置 `failed` + `status_reason`。
-3. 进程重启恢复：启动时把残留 `indexing` 行改回 `pending`（或标记 `failed: interrupted by restart`，二选一在实现里定并在 README 说明）；`pending` 继续消费。
-4. 同 kb 串行：per-kb 锁（进程内 `threading.Lock` 或 DB 领取时按 kb 互斥），避免并发写同一向量集合/图。
+3. 进程重启恢复：**实现选择把残留 `indexing` 行改回 `pending` 重试**（首次 worker pass 执行；重跑前清理可能残留的腿，索引失败才置 `failed`）；`pending` 继续消费。
+4. 同 kb 串行：per-kb 锁（`KbWorker` 内按 kb 的 `threading.Lock`，单个 worker 线程本身也顺序处理文件队列），避免并发写同一向量集合/图。
 5. kb 建档/拆除同理：`grove_provisioning` / `grove_deleting` 标记由 worker 清除；删除任务幂等可重入。
 
 ### 8.5 上传与本体写入要点
