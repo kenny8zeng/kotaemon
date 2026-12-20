@@ -39,10 +39,15 @@ from .errors import GroveError
 from .index_store import (
     CONFIG_BUSINESS_SCENARIO,
     CONFIG_CREATED_AT,
+    CONFIG_DELETING,
+    CONFIG_DELETING_SINCE,
     CONFIG_DESCRIPTION,
     CONFIG_EMBEDDING,
     CONFIG_KB_VERSION,
     CONFIG_ONTOLOGY_UPDATED_AT,
+    CONFIG_PROVISIONING,
+    CONFIG_PROVISIONING_REASON,
+    CONFIG_PROVISIONING_RETRY_AFTER,
     CONFIG_REBUILDING,
     CONFIG_REBUILDING_REASON,
     CONFIG_REBUILDING_RETRY_AFTER,
@@ -95,6 +100,7 @@ SUPPORTED_FILTERS = ("file_ids",)
 #: default is conservative; an operator can shorten it per index.
 DEFAULT_REBUILDING_RETRY_AFTER = 60
 DEFAULT_NOT_READY_RETRY_AFTER = 30
+DEFAULT_PROVISIONING_RETRY_AFTER = 2
 
 
 @dataclass(frozen=True)
@@ -354,7 +360,33 @@ def kb_state(
     graph_node_count: Optional[int],
     graph_error: Optional[str],
 ) -> _State:
-    """The knowledge base's lifecycle state, from measured facts only."""
+    """The knowledge base's lifecycle state, from measured facts only.
+
+    Priority is ``deleting`` > ``provisioning`` > ``rebuilding`` >
+    ``migration_pending`` > ``degraded`` > ``ready``: an accepted teardown
+    hides every other fact about the row, and an unfinished provisioning is
+    reported as such even before the legs can be measured.
+    """
+    if bool(row.config.get(CONFIG_DELETING)):
+        since = row.config.get(CONFIG_DELETING_SINCE)
+        reason = (
+            f"deletion accepted at {since}; teardown in progress"
+            if since
+            else "deletion accepted; teardown in progress"
+        )
+        return _State("deleting", reason)
+
+    if bool(row.config.get(CONFIG_PROVISIONING)):
+        reason = str(
+            row.config.get(CONFIG_PROVISIONING_REASON)
+            or "knowledge base is being provisioned"
+        )
+        retry_after = _int_or(
+            row.config.get(CONFIG_PROVISIONING_RETRY_AFTER),
+            DEFAULT_PROVISIONING_RETRY_AFTER,
+        )
+        return _State("provisioning", reason, retry_after)
+
     if bool(row.config.get(CONFIG_REBUILDING)):
         reason = str(
             row.config.get(CONFIG_REBUILDING_REASON)
@@ -401,7 +433,21 @@ def retrieval_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
     ``kb_rebuilding`` while a rebuild is flagged, ``kb_not_ready`` when there are
     no vectors at all *or* the stored vectors belong to another embedding model
     (serving them would return noise, which the contract would rather fail on).
+    A ``deleting`` knowledge base is gone from the data plane (``404``); a
+    ``provisioning`` one is temporarily not ready yet (``503 kb_not_ready``).
     """
+    if descriptor.state == "deleting":
+        raise GroveError("not_found", "knowledge base not found")
+    if descriptor.state == "provisioning":
+        retry_after = _int_or(
+            descriptor.index.config.get(CONFIG_PROVISIONING_RETRY_AFTER),
+            DEFAULT_PROVISIONING_RETRY_AFTER,
+        )
+        raise GroveError(
+            "kb_not_ready",
+            descriptor.state_reason or "knowledge base is being provisioned",
+            retry_after_seconds=retry_after,
+        )
     if descriptor.state == "rebuilding":
         retry_after = _int_or(
             descriptor.index.config.get(CONFIG_REBUILDING_RETRY_AFTER),
@@ -482,23 +528,31 @@ def _etag(kb_id: str, version: int, digest: str) -> str:
 def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
     """Assemble the descriptor from live measurements of every leg."""
     collection = semantica_collection_name(row.kb_id)
-    vectors = _vector_leg(settings, row)
-
-    # The graph name is NOT the vector collection name: the collection carries an
-    # embedding-provider suffix (``kh_index_9951--api-qwen3-embedding-4b``) while
-    # the FalkorDB graph is always ``kh_index_{id}`` (see the Semantica index
-    # type). Using the collection here made graph_facts look for a graph that
-    # never exists, so every knowledge base reported an empty graph leg and a
-    # degraded state -- and search refused with 503.
-    graph_name = (
-        vectors.graph_name if vectors is not None else graph_name_for(collection)
-    )
+    graph_name = graph_name_for(collection)
     graph_error: Optional[str] = None
     graph_node_count: Optional[int] = None
-    try:
-        graph_node_count = graph_facts(settings, graph_name)
-    except GroveError as exc:
-        graph_error = exc.message
+    if bool(row.config.get(CONFIG_DELETING)) or bool(
+        row.config.get(CONFIG_PROVISIONING)
+    ):
+        # A kb being provisioned has no allocated legs to measure yet, and one
+        # being deleted may already have lost them: measuring would only turn a
+        # clean lifecycle state into an upstream error.
+        vectors = None
+    else:
+        vectors = _vector_leg(settings, row)
+        # The graph name is NOT the vector collection name: the collection carries an
+        # embedding-provider suffix (``kh_index_9951--api-qwen3-embedding-4b``) while
+        # the FalkorDB graph is always ``kh_index_{id}`` (see the Semantica index
+        # type). Using the collection here made graph_facts look for a graph that
+        # never exists, so every knowledge base reported an empty graph leg and a
+        # degraded state -- and search refused with 503.
+        graph_name = (
+            vectors.graph_name if vectors is not None else graph_name_for(collection)
+        )
+        try:
+            graph_node_count = graph_facts(settings, graph_name)
+        except GroveError as exc:
+            graph_error = exc.message
 
     state = kb_state(settings, row, vectors, graph_node_count, graph_error)
     created_at, updated_at = kb_timestamps(row)
@@ -672,14 +726,20 @@ def _normalize_timestamp(raw: Any) -> Optional[str]:
 def _description(row: IndexRow) -> Optional[str]:
     """Operator-supplied description: the explicit key first, then the scenario.
 
-    ``obie_business_scenario`` is the closest thing operators already write, so
-    it stands in for a description instead of inventing a second field they
-    would have to fill in twice.
+    ``grove_description`` being present (even as ``null``) is authoritative, so
+    ``PATCH {"description": null}`` really clears the description instead of
+    falling back to ``obie_business_scenario``. ``obie_business_scenario`` is
+    the closest thing older operators already wrote, so it stands in for a
+    description when no explicit key exists.
     """
-    for key in (CONFIG_DESCRIPTION, CONFIG_BUSINESS_SCENARIO):
-        value = row.config.get(key)
+    if CONFIG_DESCRIPTION in row.config:
+        value = row.config.get(CONFIG_DESCRIPTION)
         if isinstance(value, str) and value.strip():
             return value.strip()
+        return None
+    value = row.config.get(CONFIG_BUSINESS_SCENARIO)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
     return None
 
 

@@ -41,7 +41,16 @@ from .descriptor import (
 )
 from .errors import GroveError
 from .index_store import (
+    COLLECTION_INDEX_TYPE,
+    CONFIG_CREATED_AT,
+    CONFIG_DELETING,
+    CONFIG_DESCRIPTION,
+    CONFIG_INDEX_TYPE,
+    CONFIG_PROVISIONING,
+    CONFIG_UPDATED_AT,
+    SEMANTICA_INDEX_TYPE,
     IndexRow,
+    create_index_row,
     create_token_record,
     delete_token_record,
     find_token_by_hash,
@@ -50,9 +59,12 @@ from .index_store import (
     list_index_rows,
     list_token_records,
     load_index_row,
+    mark_kb_deleting,
     stored_ontology,
+    update_index_metadata,
 )
 from .schema import validate_payload
+from .worker import KbWorker
 
 __all__ = [
     "KnowledgeBaseService",
@@ -76,6 +88,19 @@ ROLE_RANK = {"reader": 0, "writer": 1, "admin": 2}
 
 #: Retry hint for the endpoints that depend on a storage leg.
 STORAGE_RETRY_AFTER = 30
+
+#: ``Retry-After`` on async accept responses (``POST /kbs``, ``DELETE``).
+ASYNC_RETRY_AFTER = 2
+
+#: Contract limits not expressed by the field tables (minLength/maxLength).
+MAX_KB_NAME_LENGTH = 120
+MAX_KB_DESCRIPTION_LENGTH = 2000
+
+#: ``CreateKbRequest.index_type`` values mapped to the row's dotted class path.
+KB_INDEX_TYPES = {
+    "semantica": SEMANTICA_INDEX_TYPE,
+    "collection": COLLECTION_INDEX_TYPE,
+}
 
 #: Marker the answer model is told to emit when the evidence does not cover the
 #: question. It is a protocol constant of the prompt, not a string we guess at
@@ -194,8 +219,11 @@ def authorize(
 class KnowledgeBaseService:
     """Operations over the deployment's knowledge bases and managed tokens."""
 
-    def __init__(self, settings: GroveApiSettings):
+    def __init__(self, settings: GroveApiSettings, worker: KbWorker | None = None):
         self.settings = settings
+        #: Lifecycle queue worker; tests swap ``worker.runner`` for a fake and
+        #: call ``worker.run_once()`` instead of starting a thread.
+        self.worker = worker or KbWorker(settings)
 
     # --- identity ---------------------------------------------------------
 
@@ -427,6 +455,109 @@ class KnowledgeBaseService:
         )
         return {"items": window, "next_cursor": next_cursor}
 
+    # --- POST /kbs --------------------------------------------------------
+
+    def create_kb(
+        self, body: dict[str, Any], identity: Identity | None = None
+    ) -> Descriptor:
+        """``POST /kbs``: create the row and queue provisioning.
+
+        The row exists immediately (so ``GET /kbs/{kb_id}`` can be polled) and
+        starts ``provisioning``; the worker clears the flag after creating the
+        index tables and file-storage directory. Names are unique across every
+        existing row, including rows still ``deleting``.
+        """
+        ident = self._identity(identity)
+        require_unscoped_admin(ident)
+        name = _validated_kb_name(body.get("name"))
+        description = _validated_kb_description(body.get("description"))
+        index_flavour = body.get("index_type") or "semantica"
+        if index_flavour not in KB_INDEX_TYPES:
+            raise GroveError(
+                "invalid_request",
+                f"index_type must be one of {sorted(KB_INDEX_TYPES)}",
+                details={"field": "index_type"},
+            )
+        now = _now_iso()
+        config: dict[str, Any] = {
+            CONFIG_CREATED_AT: now,
+            CONFIG_UPDATED_AT: now,
+            CONFIG_PROVISIONING: True,
+            CONFIG_INDEX_TYPE: index_flavour,
+            CONFIG_DESCRIPTION: description,
+        }
+        row = create_index_row(
+            name=name,
+            index_type=KB_INDEX_TYPES[index_flavour],
+            config=config,
+        )
+        self.worker.wake()
+        return self.descriptor(row.kb_id, ident)
+
+    # --- PATCH /kbs/{kb_id} -----------------------------------------------
+
+    def update_kb(
+        self, kb_id: str, body: dict[str, Any], identity: Identity | None = None
+    ) -> Descriptor:
+        """``PATCH /kbs/{kb_id}``: rename and/or re-describe a knowledge base."""
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="admin")
+        row = self.require_row(kb_id, ident)
+        if bool(row.config.get(CONFIG_DELETING)):
+            raise GroveError("not_found", "knowledge base not found")
+        has_name = "name" in body
+        has_description = "description" in body
+        if not has_name and not has_description:
+            raise GroveError(
+                "invalid_request",
+                "at least one of name or description must be present",
+                details={"field": "name"},
+            )
+        name = _validated_kb_name(body.get("name")) if has_name else None
+        description = (
+            _validated_kb_description(body.get("description"))
+            if has_description
+            else None
+        )
+        current = self.descriptor(kb_id, ident)
+        expected_version = body.get("expected_version")
+        if expected_version is not None and expected_version != current.version:
+            raise GroveError(
+                "kb_version_stale",
+                f"expected_version {expected_version} does not match the "
+                f"current version {current.version}; re-read the descriptor",
+                details={
+                    "expected_version": expected_version,
+                    "current_version": current.version,
+                },
+            )
+        update_index_metadata(
+            kb_id,
+            name=name,
+            description_set=has_description,
+            description=description,
+            updated_at=_now_iso(),
+        )
+        return self.descriptor(kb_id, ident)
+
+    # --- DELETE /kbs/{kb_id} ----------------------------------------------
+
+    def delete_kb(self, kb_id: str, identity: Identity | None = None) -> dict[str, Any]:
+        """``DELETE /kbs/{kb_id}``: accept teardown and return ``deleting``.
+
+        Idempotent: deleting a kb already flagged ``deleting`` answers the same
+        accepted body. The row stays in ``ktem__index`` (and ``GET /kbs/{kb_id}``
+        keeps answering 200 with ``state: deleting``) until the worker finishes
+        and removes it.
+        """
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="admin")
+        row = self.require_row(kb_id, ident)
+        if not bool(row.config.get(CONFIG_DELETING)):
+            mark_kb_deleting(row.kb_id, _now_iso())
+        self.worker.wake()
+        return {"kb_id": row.kb_id, "state": "deleting"}
+
     # --- POST /kbs/{kb_id}/search ----------------------------------------
 
     def search(
@@ -434,6 +565,8 @@ class KnowledgeBaseService:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         descriptor = self.descriptor(kb_id, identity)
+        if descriptor.state == "deleting":
+            raise GroveError("not_found", "knowledge base not found")
         options = self._retrieval_options(descriptor, request)
         retrieval_gate(descriptor, self.settings)
         evidence = self._retrieve(descriptor, options)
@@ -465,6 +598,8 @@ class KnowledgeBaseService:
     ) -> dict[str, Any]:
         started = time.perf_counter()
         descriptor = self.descriptor(kb_id, identity)
+        if descriptor.state == "deleting":
+            raise GroveError("not_found", "knowledge base not found")
         options = self._retrieval_options(descriptor, request)
         answer_options = _answer_options(request.get("answer"))
         include_context = bool(request.get("include_context", False))
@@ -878,7 +1013,7 @@ class KnowledgeBaseService:
         try:
             try:
                 rows = connection.execute(
-                    f"SELECT id FROM index__{kb_id}__source ORDER BY id"
+                    f"SELECT id FROM index__{kb_id}__source ORDER BY id"  # noqa: S608
                 ).fetchall()
             except sqlite3.Error:
                 return []
@@ -964,6 +1099,42 @@ class KnowledgeBaseService:
 
 
 # --- helpers --------------------------------------------------------------
+
+
+def _validated_kb_name(raw: Any) -> str:
+    """``name``: non-empty, at most 120 characters (contract lengths)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise GroveError(
+            "invalid_request",
+            "name must be a non-empty string",
+            details={"field": "name"},
+        )
+    if len(raw) > MAX_KB_NAME_LENGTH:
+        raise GroveError(
+            "invalid_request",
+            f"name must be at most {MAX_KB_NAME_LENGTH} characters",
+            details={"field": "name"},
+        )
+    return raw
+
+
+def _validated_kb_description(raw: Any) -> str | None:
+    """``description``: null or a string of at most 2000 characters."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise GroveError(
+            "invalid_request",
+            "description must be a string or null",
+            details={"field": "description"},
+        )
+    if len(raw) > MAX_KB_DESCRIPTION_LENGTH:
+        raise GroveError(
+            "invalid_request",
+            f"description must be at most {MAX_KB_DESCRIPTION_LENGTH} characters",
+            details={"field": "description"},
+        )
+    return raw
 
 
 def _now_iso() -> str:

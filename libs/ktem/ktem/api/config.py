@@ -24,6 +24,7 @@ __all__ = [
     "LOCAL_EMBEDDING_MODEL",
     "MIN_API_KEY_LENGTH",
     "DEFAULT_MAX_UPLOAD_BYTES",
+    "DEFAULT_KB_WORKER_POLL_SECONDS",
     "VECTOR_BACKENDS",
     "WIRED_BACKENDS",
     "GroveApiSettings",
@@ -49,6 +50,11 @@ MIN_API_KEY_LENGTH = 16
 #: Largest document upload accepted (``GROVE_MAX_UPLOAD_BYTES``): 50 MiB.
 #: Enforced before anything is written to disk, with ``413 payload_too_large``.
 DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+#: Default poll interval of the KB lifecycle worker, in seconds. The worker
+#: wakes immediately on a new create/delete, so this only bounds recovery and
+#: retry latency.
+DEFAULT_KB_WORKER_POLL_SECONDS = 2
 
 #: Deployment-wide vector backend whitelist (``GROVE_VECTOR_BACKEND``), sorted.
 #: Same list as semantica's ``VectorStore.SUPPORTED_BACKENDS``; repeated here for
@@ -174,6 +180,12 @@ class GroveApiSettings:
     validate_responses: bool = True
     #: Largest document upload accepted, in bytes (``GROVE_MAX_UPLOAD_BYTES``).
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
+    #: Run the in-process KB lifecycle worker (``GROVE_KB_WORKER``). Disable for
+    #: tests or a deployment that runs the worker elsewhere; DB rows remain the
+    #: queue either way.
+    kb_worker_enabled: bool = True
+    #: Worker poll interval in seconds (``GROVE_KB_WORKER_POLL_SECONDS``).
+    kb_worker_poll_seconds: int = DEFAULT_KB_WORKER_POLL_SECONDS
 
     @classmethod
     def from_env(cls) -> "GroveApiSettings":
@@ -226,6 +238,10 @@ class GroveApiSettings:
             validate_responses=_env_bool("GROVE_VALIDATE_RESPONSES", True),
             max_upload_bytes=_env_int(
                 "GROVE_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES
+            ),
+            kb_worker_enabled=_env_bool("GROVE_KB_WORKER", True),
+            kb_worker_poll_seconds=_env_int(
+                "GROVE_KB_WORKER_POLL_SECONDS", DEFAULT_KB_WORKER_POLL_SECONDS
             ),
         )
 
@@ -311,6 +327,11 @@ class GroveApiSettings:
             found.append(
                 "GROVE_MAX_UPLOAD_BYTES must be a positive number of bytes, "
                 f"got {self.max_upload_bytes}"
+            )
+        if self.kb_worker_poll_seconds <= 0:
+            found.append(
+                "GROVE_KB_WORKER_POLL_SECONDS must be positive, "
+                f"got {self.kb_worker_poll_seconds}"
             )
         return found
 

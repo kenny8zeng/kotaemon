@@ -48,6 +48,11 @@ __all__ = [
     "load_index_row",
     "list_index_rows",
     "write_index_config",
+    "create_index_row",
+    "update_index_metadata",
+    "mark_kb_deleting",
+    "finish_provisioning",
+    "delete_index_row",
     "doc_count",
     "stored_ontology",
     "hash_token",
@@ -64,6 +69,8 @@ __all__ = [
 
 #: The index type whose collection naming and legs this module understands.
 SEMANTICA_INDEX_TYPE = "ktem.index.file.semantica.SemanticaFileIndex"
+#: The plain file collection index type (vectors only, no graph or ontology).
+COLLECTION_INDEX_TYPE = "ktem.index.file.FileIndex"
 
 #: Chunk nodes of the graph leg (mirrors ``pipelines.SEMANTICA_GRAPH_LABEL``).
 GRAPH_NODE_LABEL = "GroveChunk"
@@ -86,6 +93,18 @@ CONFIG_ONTOLOGY_UPDATED_AT = "obie_ontology_updated_at"
 CONFIG_ONTOLOGY = "obie_ontology"
 CONFIG_BUSINESS_SCENARIO = "obie_business_scenario"
 CONFIG_DESCRIPTION = "grove_description"
+
+#: Lifecycle markers written by the API's KB CRUD endpoints. ``grove_deleting``
+#: wins over ``grove_provisioning``: a knowledge base accepted for teardown is
+#: torn down by the worker even if provisioning never finished.
+CONFIG_PROVISIONING = "grove_provisioning"
+CONFIG_PROVISIONING_REASON = "grove_provisioning_reason"
+CONFIG_PROVISIONING_RETRY_AFTER = "grove_provisioning_retry_after"
+CONFIG_DELETING = "grove_deleting"
+CONFIG_DELETING_SINCE = "grove_deleting_since"
+#: The contract's ``index_type`` flavour (``semantica`` / ``collection``);
+#: kept separate from the full dotted class path stored in ``ktem__index``.
+CONFIG_INDEX_TYPE = "grove_index_type"
 
 #: Managed bearer tokens live in the index database next to ``ktem__index`` so a
 #: deployment has one file to back up and one lock to reason about. The
@@ -243,6 +262,228 @@ def _as_index_id(kb_id: str) -> Any:
         return int(kb_id)
     except (TypeError, ValueError):
         return kb_id
+
+
+def _conflict_name_taken() -> GroveError:
+    return GroveError(
+        "conflict",
+        "a knowledge base with this name already exists",
+        details={"field": "name", "reason": "name_taken"},
+    )
+
+
+@contextlib.contextmanager
+def _write_transaction():
+    """One ``BEGIN IMMEDIATE`` transaction on the index database.
+
+    All API-side row writes (create, metadata update, lifecycle flags, row
+    removal) go through this so they cannot interleave with each other or with
+    the app's own config writes, and so a failure leaves no partial row.
+    """
+    path = index_db_path()
+    if not path.is_file():
+        raise GroveError(
+            "upstream_unavailable", f"index database unavailable at {path}"
+        )
+    connection = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield connection
+            connection.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
+            raise
+    except GroveError:
+        raise
+    except sqlite3.Error as exc:
+        raise GroveError(
+            "upstream_unavailable", f"cannot write the index database: {exc}"
+        ) from exc
+    finally:
+        connection.close()
+
+
+def _parse_config(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        parsed = {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def create_index_row(*, name: str, index_type: str, config: dict[str, Any]) -> IndexRow:
+    """Insert one ``ktem__index`` row; a taken name is the contract's 409."""
+    with _write_transaction() as connection:
+        try:
+            existing = connection.execute(
+                "SELECT id FROM ktem__index WHERE name = ?", (name,)
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable", f"cannot read ktem__index: {exc}"
+            ) from exc
+        if existing is not None:
+            raise _conflict_name_taken()
+        try:
+            cursor = connection.execute(
+                "INSERT INTO ktem__index (name, index_type, config) "
+                "VALUES (?, ?, ?)",
+                (name, index_type, json.dumps(config, ensure_ascii=False)),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise _conflict_name_taken() from exc
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable", f"cannot insert ktem__index: {exc}"
+            ) from exc
+        kb_id = str(cursor.lastrowid)
+    return IndexRow(kb_id=kb_id, name=name, index_type=index_type, config=config)
+
+
+def update_index_metadata(
+    kb_id: str,
+    *,
+    name: str | None = None,
+    description_set: bool = False,
+    description: str | None = None,
+    updated_at: str,
+) -> IndexRow:
+    """Apply a ``PATCH`` to one row's name and/or description.
+
+    Only the fields the caller set are touched; the rest of the config (version
+    counters, ontology, lifecycle flags) is preserved. Renaming to a name held
+    by any other row -- including a row still ``deleting`` -- is the contract's
+    ``409 conflict``.
+    """
+    with _write_transaction() as connection:
+        row = connection.execute(
+            "SELECT id, name, index_type, config FROM ktem__index WHERE id = ?",
+            (_as_index_id(kb_id),),
+        ).fetchone()
+        if row is None:
+            raise GroveError("not_found", "knowledge base not found")
+        config = _parse_config(row[3])
+        if bool(config.get(CONFIG_DELETING)):
+            raise GroveError("not_found", "knowledge base not found")
+        current_name = row[1] or ""
+        new_name = current_name if name is None else name
+        if new_name != current_name:
+            clash = connection.execute(
+                "SELECT id FROM ktem__index WHERE name = ? AND id != ?",
+                (new_name, row[0]),
+            ).fetchone()
+            if clash is not None:
+                raise _conflict_name_taken()
+        if description_set:
+            config[CONFIG_DESCRIPTION] = description
+        config[CONFIG_UPDATED_AT] = updated_at
+        try:
+            connection.execute(
+                "UPDATE ktem__index SET name = ?, config = ? WHERE id = ?",
+                (
+                    new_name,
+                    json.dumps(config, ensure_ascii=False),
+                    row[0],
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise _conflict_name_taken() from exc
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable", f"cannot update ktem__index: {exc}"
+            ) from exc
+        index_type = row[2] or ""
+    return IndexRow(
+        kb_id=str(row[0]),
+        name=new_name,
+        index_type=index_type,
+        config=config,
+    )
+
+
+def mark_kb_deleting(kb_id: str, since: str) -> None:
+    """Flag a row for teardown; idempotent when already flagged."""
+    with _write_transaction() as connection:
+        row = connection.execute(
+            "SELECT id, config FROM ktem__index WHERE id = ?",
+            (_as_index_id(kb_id),),
+        ).fetchone()
+        if row is None:
+            raise GroveError("not_found", "knowledge base not found")
+        config = _parse_config(row[1])
+        if bool(config.get(CONFIG_DELETING)):
+            return
+        config[CONFIG_DELETING] = True
+        config[CONFIG_DELETING_SINCE] = since
+        # A teardown cancels a still-running provisioning: the worker treats
+        # deleting as the higher-priority task and removes the row entirely.
+        for key in (
+            CONFIG_PROVISIONING,
+            CONFIG_PROVISIONING_REASON,
+            CONFIG_PROVISIONING_RETRY_AFTER,
+        ):
+            config.pop(key, None)
+        config[CONFIG_UPDATED_AT] = since
+        try:
+            connection.execute(
+                "UPDATE ktem__index SET config = ? WHERE id = ?",
+                (json.dumps(config, ensure_ascii=False), row[0]),
+            )
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable", f"cannot mark kb deleting: {exc}"
+            ) from exc
+
+
+def finish_provisioning(kb_id: str) -> bool:
+    """Clear the provisioning markers once the worker finished allocation."""
+    with _write_transaction() as connection:
+        row = connection.execute(
+            "SELECT id, config FROM ktem__index WHERE id = ?",
+            (_as_index_id(kb_id),),
+        ).fetchone()
+        if row is None:
+            return False
+        config = _parse_config(row[1])
+        changed = False
+        for key in (
+            CONFIG_PROVISIONING,
+            CONFIG_PROVISIONING_REASON,
+            CONFIG_PROVISIONING_RETRY_AFTER,
+        ):
+            if key in config:
+                config.pop(key, None)
+                changed = True
+        if changed:
+            try:
+                connection.execute(
+                    "UPDATE ktem__index SET config = ? WHERE id = ?",
+                    (json.dumps(config, ensure_ascii=False), row[0]),
+                )
+            except sqlite3.Error as exc:
+                raise GroveError(
+                    "upstream_unavailable",
+                    f"cannot finish provisioning: {exc}",
+                ) from exc
+    return True
+
+
+def delete_index_row(kb_id: str) -> bool:
+    """Remove the ``ktem__index`` row; ``False`` when it was already gone."""
+    with _write_transaction() as connection:
+        try:
+            cursor = connection.execute(
+                "DELETE FROM ktem__index WHERE id = ?", (_as_index_id(kb_id),)
+            )
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable", f"cannot delete ktem__index row: {exc}"
+            ) from exc
+        return cursor.rowcount > 0
 
 
 def doc_count(kb_id: str) -> int:

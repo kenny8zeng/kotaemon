@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +27,9 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from .config import GroveApiSettings, GroveConfigError
 from .errors import GroveError, error_response, new_request_id
-from .schema import validate_payload
+from .schema import FieldProblem, validate_payload
 from .service import (
+    ASYNC_RETRY_AFTER,
     Identity,
     KnowledgeBaseService,
     authorize,
@@ -113,12 +115,31 @@ def create_app(
         else validate_responses
     )
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        """Run the in-process KB lifecycle worker while the app is serving.
+
+        Only a real server run (uvicorn, ``python -m ktem.api``) enters the
+        lifespan; a bare ``TestClient(app)`` never starts the thread. Tests that
+        drive the queue synchronously call ``service.worker.run_once()`` with an
+        injected runner instead.
+        """
+        worker = getattr(service, "worker", None)
+        if settings.kb_worker_enabled and worker is not None:
+            worker.start()
+        try:
+            yield
+        finally:
+            if worker is not None:
+                worker.stop()
+
     app = FastAPI(
         title="Grove Knowledge Base Service API",
         version=settings.service_version,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.service = service
@@ -208,6 +229,41 @@ def create_app(
         if check_responses:
             validate_response("KbDescriptor", descriptor.body, f"GET /kbs/{kb_id}")
         return JSONResponse(content=descriptor.body, headers=headers)
+
+    @app.post("/kbs")
+    async def create_knowledge_base(request: Request) -> JSONResponse:
+        identity = _identity(request)
+        require_unscoped_admin(identity)
+        body = await _json_body(request)
+        _require_schema("CreateKbRequest", body, "create kb request")
+        descriptor = service.create_kb(body, identity=identity)
+        response = respond("KbDescriptor", descriptor.body, "POST /kbs")
+        response.status_code = 201
+        response.headers["Location"] = f"/kbs/{descriptor.kb_id}"
+        response.headers["Retry-After"] = str(ASYNC_RETRY_AFTER)
+        return response
+
+    @app.patch("/kbs/{kb_id}")
+    async def update_knowledge_base(kb_id: str, request: Request) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="admin")
+        body = await _json_body(request)
+        _require_schema("UpdateKbRequest", body, "update kb request")
+        descriptor = service.update_kb(kb_id, body, identity=identity)
+        response = respond("KbDescriptor", descriptor.body, f"PATCH /kbs/{kb_id}")
+        response.headers["ETag"] = descriptor.etag
+        return response
+
+    @app.delete("/kbs/{kb_id}")
+    def delete_knowledge_base(kb_id: str, request: Request) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="admin")
+        payload = service.delete_kb(kb_id, identity=identity)
+        response = respond("KbDeletion", payload, f"DELETE /kbs/{kb_id}")
+        response.status_code = 202
+        response.headers["Location"] = f"/kbs/{kb_id}"
+        response.headers["Retry-After"] = str(ASYNC_RETRY_AFTER)
+        return response
 
     @app.post("/kbs/{kb_id}/search")
     async def search_knowledge_base(kb_id: str, request: Request) -> JSONResponse:
@@ -401,7 +457,19 @@ async def _json_body(request: Request) -> dict[str, Any]:
 def _require_schema(schema_name: str, body: dict[str, Any], label: str) -> None:
     problems = validate_payload(schema_name, body)
     if problems:
-        raise _invalid_request(problems, label)
+        # ``validate_payload`` prefixes every path with the schema name; the
+        # contract's ``details.field`` names the request field itself.
+        prefix = f"{schema_name}."
+        relative = [
+            FieldProblem(
+                problem.path[len(prefix) :]
+                if problem.path.startswith(prefix)
+                else problem.path,
+                problem.message,
+            )
+            for problem in problems
+        ]
+        raise _invalid_request(relative, label)
 
 
 def _etag_matches(if_none_match: str, etag: str) -> bool:

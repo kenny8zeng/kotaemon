@@ -41,8 +41,10 @@ from ktem.api.errors import (
     error_payload,
     error_response,
 )
+from ktem.api.index_store import create_index_row
 from ktem.api.schema import SCHEMAS, validate_payload
 from ktem.api.service import Evidence, Identity, KnowledgeBaseService, authorize
+from ktem.api.worker import KbTaskRunner, KbWorker
 
 API_KEY = "test-key-not-a-real-secret-0123456789"
 
@@ -2190,3 +2192,638 @@ def test_error_codes_cover_the_v2_additions():
     assert frozenset({"kb_rebuilding", "kb_not_ready", "rate_limited"}) == (
         RETRYABLE_CODES
     )
+
+
+# ---------------------------------------------------------------------------
+# KB create / update / delete (API-V2 Stage 2)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingRunner:
+    """Synchronous stand-in for ``KbTaskRunner`` used by the KB CRUD tests."""
+
+    def __init__(self):
+        self.provisioned: list[str] = []
+        self.deleted: list[str] = []
+        self.provision_error: Exception | None = None
+        self.delete_error: Exception | None = None
+
+    def provision(self, row):
+        if self.provision_error is not None:
+            raise self.provision_error
+        self.provisioned.append(str(row.kb_id))
+
+    def delete(self, row):
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append(str(row.kb_id))
+
+
+@pytest.fixture
+def kb_store_db(tmp_path, monkeypatch) -> Path:
+    """A fresh index database with only ``ktem__index``."""
+    path = tmp_path / "kb_store.db"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE ktem__index (id INTEGER PRIMARY KEY, "
+        "name VARCHAR NOT NULL UNIQUE, index_type VARCHAR NOT NULL, config JSON)"
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("GROVE_INDEX_DB", str(path))
+    return path
+
+
+def _kb_runtime_client(kb_scope: tuple[str, ...] = ()):
+    settings = GroveApiSettings(
+        api_key=API_KEY,
+        kb_scope=kb_scope,
+        vector_backend="faiss",
+        graph_host="",
+        validate_responses=True,
+        kb_worker_enabled=False,
+    )
+    service = KnowledgeBaseService(settings)
+    runner = _RecordingRunner()
+    service.worker.runner = runner
+    client = TestClient(create_app(settings, service, validate_responses=True))
+    return client, service, runner, settings
+
+
+@pytest.fixture
+def kb_env(kb_store_db, monkeypatch):
+    """KB CRUD client against a real temp DB, with the measurement legs stubbed."""
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", lambda path: None)
+    monkeypatch.setattr(
+        "ktem.api.descriptor.qdrant_collection_facts", lambda *a, **k: None
+    )
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        "ktem.api.descriptor._source_timestamps", lambda kb_id: (None, None)
+    )
+
+    def build(
+        kb_scope: tuple[str, ...] = (),
+    ) -> tuple[TestClient, KnowledgeBaseService, _RecordingRunner, GroveApiSettings]:
+        return _kb_runtime_client(kb_scope)
+
+    return build
+
+
+def _kb_row(kb_store_db: Path, kb_id: str):
+    connection = sqlite3.connect(kb_store_db)
+    try:
+        row = connection.execute(
+            "SELECT name, index_type, config FROM ktem__index WHERE id = ?",
+            (int(kb_id),),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return row[0], row[1], json.loads(row[2])
+
+
+def test_create_kb_returns_201_provisioning_and_worker_finishes(kb_env, kb_store_db):
+    client, service, runner, settings = kb_env()
+
+    response = client.post(
+        "/kbs", headers=_auth(), json={"name": "新品资料库", "description": "规格"}
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert validate_payload("KbDescriptor", body) == []
+    kb_id = body["kb_id"]
+    assert body["state"] == "provisioning"
+    assert body["name"] == "新品资料库"
+    assert body["description"] == "规格"
+    assert body["index_type"] == "semantica"
+    assert response.headers["Location"] == f"/kbs/{kb_id}"
+    assert response.headers["Retry-After"] == "2"
+
+    name, index_type, config = _kb_row(kb_store_db, kb_id)
+    assert name == "新品资料库"
+    assert index_type == "ktem.index.file.semantica.SemanticaFileIndex"
+    assert config["grove_provisioning"] is True
+    assert config["grove_index_type"] == "semantica"
+    assert config["grove_created_at"]
+    assert config["grove_description"] == "规格"
+
+    during = client.get(f"/kbs/{kb_id}", headers=_auth())
+    assert during.status_code == 200
+    assert during.json()["state"] == "provisioning"
+
+    assert service.worker.run_once() == 1
+    assert runner.provisioned == [kb_id]
+    _, _, config = _kb_row(kb_store_db, kb_id)
+    assert "grove_provisioning" not in config
+
+    after = client.get(f"/kbs/{kb_id}", headers=_auth())
+    assert after.status_code == 200
+    assert after.json()["state"] != "provisioning"
+    assert validate_payload("KbDescriptor", after.json()) == []
+
+
+def test_create_kb_collection_flavour_maps_to_file_index(kb_env, kb_store_db):
+    client, _, _, _ = kb_env()
+
+    response = client.post(
+        "/kbs",
+        headers=_auth(),
+        json={"name": "纯文件集合", "index_type": "collection"},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["index_type"] == "collection"
+    assert body["description"] is None
+    _, index_type, config = _kb_row(kb_store_db, body["kb_id"])
+    assert index_type == "ktem.index.file.FileIndex"
+    assert config["grove_index_type"] == "collection"
+
+
+def test_create_kb_name_is_unique_including_deleting_rows(kb_env):
+    client, service, _, _ = kb_env()
+    created = client.post("/kbs", headers=_auth(), json={"name": "重复库"})
+    assert created.status_code == 201
+    kb_id = created.json()["kb_id"]
+
+    duplicate = client.post("/kbs", headers=_auth(), json={"name": "重复库"})
+    assert duplicate.status_code == 409
+    error = duplicate.json()["error"]
+    assert error["code"] == "conflict"
+    assert error["details"] == {"field": "name", "reason": "name_taken"}
+
+    accepted = client.delete(f"/kbs/{kb_id}", headers=_auth())
+    assert accepted.status_code == 202
+    while_deleting = client.post("/kbs", headers=_auth(), json={"name": "重复库"})
+    assert while_deleting.status_code == 409
+    assert while_deleting.json()["error"]["details"]["reason"] == "name_taken"
+
+    service.worker.run_once()
+    recreated = client.post("/kbs", headers=_auth(), json={"name": "重复库"})
+    assert recreated.status_code == 201
+
+
+def test_create_kb_rejects_invalid_bodies(kb_env):
+    client, _, _, _ = kb_env()
+
+    missing = client.post("/kbs", headers=_auth(), json={})
+    assert missing.status_code == 400
+    assert missing.json()["error"]["code"] == "invalid_request"
+    assert missing.json()["error"]["details"]["field"] == "name"
+
+    blank = client.post("/kbs", headers=_auth(), json={"name": "   "})
+    assert blank.status_code == 400
+    assert blank.json()["error"]["details"]["field"] == "name"
+
+    too_long = client.post("/kbs", headers=_auth(), json={"name": "x" * 121})
+    assert too_long.status_code == 400
+    assert too_long.json()["error"]["details"]["field"] == "name"
+
+    long_description = client.post(
+        "/kbs", headers=_auth(), json={"name": "ok", "description": "y" * 2001}
+    )
+    assert long_description.status_code == 400
+    assert long_description.json()["error"]["details"]["field"] == "description"
+
+    unknown = client.post("/kbs", headers=_auth(), json={"name": "ok", "owner": "me"})
+    assert unknown.status_code == 400
+    assert unknown.json()["error"]["code"] == "invalid_request"
+
+    bad_flavour = client.post(
+        "/kbs", headers=_auth(), json={"name": "ok", "index_type": "other"}
+    )
+    assert bad_flavour.status_code == 400
+
+
+def test_create_kb_requires_unscoped_admin(kb_env, admin_client):
+    scoped_client, _, _, _ = kb_env(kb_scope=("2",))
+
+    scoped = scoped_client.post("/kbs", headers=_auth(), json={"name": "x"})
+    assert scoped.status_code == 403
+    error = scoped.json()["error"]
+    assert error["code"] == "forbidden"
+    assert error["details"]["reason"] == "unscoped_admin_required"
+
+    reader = _issue_token(admin_client, role="reader").json()["token"]
+    scoped_admin = _issue_token(admin_client, role="admin", kb_ids=["2"]).json()[
+        "token"
+    ]
+    for token in (reader, scoped_admin):
+        response = admin_client.post(
+            "/kbs", headers=_auth(token), json={"name": "token-kb"}
+        )
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == "forbidden"
+
+
+def test_patch_and_delete_check_scope_before_role(client, admin_client):
+    out_of_scope_patch = client.patch("/kbs/9100", headers=_auth(), json={"name": "x"})
+    out_of_scope_delete = client.delete("/kbs/9100", headers=_auth())
+    assert out_of_scope_patch.status_code == 404
+    assert out_of_scope_delete.status_code == 404
+    assert out_of_scope_patch.json()["error"]["code"] == "not_found"
+
+    reader = _issue_token(admin_client, role="reader", kb_ids=["2"]).json()["token"]
+    in_scope_patch = admin_client.patch(
+        "/kbs/2", headers=_auth(reader), json={"name": "x"}
+    )
+    in_scope_delete = admin_client.delete("/kbs/2", headers=_auth(reader))
+    assert in_scope_patch.status_code == 403
+    assert in_scope_delete.status_code == 403
+    assert in_scope_patch.json()["error"]["code"] == "forbidden"
+
+    # Out of scope for a scoped reader: 404, never 403 (write endpoints too).
+    assert (
+        admin_client.patch(
+            "/kbs/5", headers=_auth(reader), json={"name": "x"}
+        ).status_code
+        == 404
+    )
+    assert admin_client.delete("/kbs/5", headers=_auth(reader)).status_code == 404
+
+
+def test_patch_renames_clears_description_and_bumps_version(kb_env, kb_store_db):
+    client, _, _, _ = kb_env()
+    created = client.post(
+        "/kbs", headers=_auth(), json={"name": "旧名字", "description": "旧描述"}
+    ).json()
+    kb_id = created["kb_id"]
+    version_before = created["version"]
+
+    renamed = client.patch(f"/kbs/{kb_id}", headers=_auth(), json={"name": "新名字"})
+    assert renamed.status_code == 200
+    body = renamed.json()
+    assert validate_payload("KbDescriptor", body) == []
+    assert body["name"] == "新名字"
+    assert body["description"] == "旧描述"
+    assert body["version"] > version_before
+    assert renamed.headers["ETag"] == body["etag"]
+    assert _kb_row(kb_store_db, kb_id)[0] == "新名字"
+
+    cleared = client.patch(f"/kbs/{kb_id}", headers=_auth(), json={"description": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["description"] is None
+    assert cleared.json()["name"] == "新名字"
+    assert cleared.json()["version"] > body["version"]
+    assert client.get(f"/kbs/{kb_id}", headers=_auth()).json()["description"] is None
+
+    other = client.post("/kbs", headers=_auth(), json={"name": "别的库"})
+    assert other.status_code == 201
+    clash = client.patch(f"/kbs/{kb_id}", headers=_auth(), json={"name": "别的库"})
+    assert clash.status_code == 409
+    assert clash.json()["error"]["details"] == {
+        "field": "name",
+        "reason": "name_taken",
+    }
+    assert _kb_row(kb_store_db, kb_id)[0] == "新名字"
+
+
+def test_patch_expected_version_conflict_and_success(kb_env, kb_store_db):
+    client, _, _, _ = kb_env()
+    created = client.post("/kbs", headers=_auth(), json={"name": "并发库"}).json()
+    kb_id = created["kb_id"]
+    current = client.get(f"/kbs/{kb_id}", headers=_auth()).json()["version"]
+
+    stale = client.patch(
+        f"/kbs/{kb_id}",
+        headers=_auth(),
+        json={"name": "新并发库", "expected_version": current + 5},
+    )
+    assert stale.status_code == 409
+    error = stale.json()["error"]
+    assert error["code"] == "kb_version_stale"
+    assert error["details"] == {
+        "expected_version": current + 5,
+        "current_version": current,
+    }
+    assert _kb_row(kb_store_db, kb_id)[0] == "并发库"
+
+    empty = client.patch(f"/kbs/{kb_id}", headers=_auth(), json={})
+    assert empty.status_code == 400
+    assert empty.json()["error"]["code"] == "invalid_request"
+
+    ok = client.patch(
+        f"/kbs/{kb_id}",
+        headers=_auth(),
+        json={"name": "新并发库", "expected_version": current},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["name"] == "新并发库"
+    assert ok.json()["version"] > current
+
+
+def test_delete_kb_flow_is_async_idempotent_and_hides_data_plane(kb_env, kb_store_db):
+    client, service, runner, _ = kb_env()
+    created = client.post("/kbs", headers=_auth(), json={"name": "待删库"}).json()
+    kb_id = created["kb_id"]
+    service.worker.run_once()
+
+    accepted = client.delete(f"/kbs/{kb_id}", headers=_auth())
+    assert accepted.status_code == 202
+    deletion = accepted.json()
+    assert validate_payload("KbDeletion", deletion) == []
+    assert deletion == {"kb_id": kb_id, "state": "deleting"}
+    assert accepted.headers["Location"] == f"/kbs/{kb_id}"
+    assert accepted.headers["Retry-After"] == "2"
+
+    _, _, config = _kb_row(kb_store_db, kb_id)
+    assert config["grove_deleting"] is True
+    assert config["grove_deleting_since"]
+    # State is still visible on the control plane while teardown is pending.
+    during = client.get(f"/kbs/{kb_id}", headers=_auth())
+    assert during.status_code == 200
+    assert during.json()["state"] == "deleting"
+    assert validate_payload("KbDescriptor", during.json()) == []
+    listing = client.get("/kbs", headers=_auth()).json()
+    assert [item["state"] for item in listing["items"]] == ["deleting"]
+    filtered = client.get("/kbs?state=deleting", headers=_auth()).json()
+    assert [item["kb_id"] for item in filtered["items"]] == [kb_id]
+
+    # Data plane and writes answer 404 while deleting.
+    search = client.post(f"/kbs/{kb_id}/search", headers=_auth(), json={"query": "x"})
+    assert search.status_code == 404
+    assert search.json()["error"]["code"] == "not_found"
+    chat = client.post(f"/kbs/{kb_id}/chat", headers=_auth(), json={"query": "x"})
+    assert chat.status_code == 404
+    patch = client.patch(f"/kbs/{kb_id}", headers=_auth(), json={"name": "改名"})
+    assert patch.status_code == 404
+
+    again = client.delete(f"/kbs/{kb_id}", headers=_auth())
+    assert again.status_code == 202
+    assert again.json() == {"kb_id": kb_id, "state": "deleting"}
+
+    # Worker tears down: row disappears, GET 404, DELETE 404.
+    assert service.worker.run_once() == 1
+    assert runner.deleted == [kb_id]
+    gone = client.get(f"/kbs/{kb_id}", headers=_auth())
+    assert gone.status_code == 404
+    assert gone.json()["error"]["code"] == "not_found"
+    assert client.get("/kbs", headers=_auth()).json()["items"] == []
+    assert client.delete(f"/kbs/{kb_id}", headers=_auth()).status_code == 404
+    assert (
+        client.post(
+            f"/kbs/{kb_id}/search", headers=_auth(), json={"query": "x"}
+        ).status_code
+        == 404
+    )
+    assert service.worker.run_once() == 0
+
+
+def test_delete_unknown_kb_is_404(kb_env):
+    client, _, _, _ = kb_env()
+
+    response = client.delete("/kbs/424242", headers=_auth())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+def test_state_priority_and_gates():
+    from ktem.api.descriptor import kb_state
+    from ktem.api.index_store import IndexRow, VectorLegFacts
+
+    settings = GroveApiSettings(
+        api_key=API_KEY, vector_backend="qdrant", embedding_dimension=512
+    )
+    vectors = VectorLegFacts(
+        backend="qdrant",
+        endpoint="http://qdrant.test:6333",
+        collection="kh_index_9",
+        dimension=512,
+        distance="cosine",
+        point_count=4,
+    )
+
+    def row(config: dict):
+        return IndexRow(
+            kb_id="9",
+            name="x",
+            index_type="ktem.index.file.semantica.SemanticaFileIndex",
+            config=config,
+        )
+
+    all_flags = {
+        "grove_deleting": True,
+        "grove_provisioning": True,
+        "grove_rebuilding": True,
+    }
+    assert kb_state(settings, row(all_flags), vectors, 4, None).state == "deleting"
+    assert (
+        kb_state(
+            settings,
+            row({"grove_provisioning": True, "grove_rebuilding": True}),
+            vectors,
+            4,
+            None,
+        ).state
+        == "provisioning"
+    )
+    assert (
+        kb_state(settings, row({"grove_rebuilding": True}), vectors, 4, None).state
+        == "rebuilding"
+    )
+    mismatched = VectorLegFacts(
+        backend="qdrant",
+        endpoint=None,
+        collection="kh_index_9",
+        dimension=2560,
+        distance="cosine",
+        point_count=4,
+    )
+    assert (
+        kb_state(settings, row({}), mismatched, 4, "graph down").state
+        == "migration_pending"
+    )
+    assert kb_state(settings, row({}), None, 0, None).state == "degraded"
+    assert kb_state(settings, row({}), vectors, 0, None).state == "degraded"
+    assert kb_state(settings, row({}), vectors, 4, None).state == "ready"
+
+
+def test_deleting_descriptor_skips_leg_measurement(kb_store_db, monkeypatch):
+    settings = GroveApiSettings(
+        api_key=API_KEY,
+        vector_backend="qdrant",
+        qdrant_url="http://qdrant.test:6333",
+        graph_host="falkordb.test",
+    )
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "INSERT INTO ktem__index VALUES (7, '待删', ?, ?)",
+        (
+            "ktem.index.file.semantica.SemanticaFileIndex",
+            json.dumps(
+                {
+                    "grove_deleting": True,
+                    "grove_deleting_since": "2026-12-01T00:00:00+08:00",
+                }
+            ),
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    def _must_not_probe(*args, **kwargs):
+        raise AssertionError("deleting descriptors must not measure legs")
+
+    monkeypatch.setattr("ktem.api.descriptor.qdrant_collection_facts", _must_not_probe)
+    monkeypatch.setattr("ktem.api.descriptor.faiss_store_facts", _must_not_probe)
+    monkeypatch.setattr("ktem.api.descriptor.graph_facts", _must_not_probe)
+
+    from ktem.api.descriptor import build_descriptor
+    from ktem.api.index_store import load_index_row
+
+    stored = load_index_row("7")
+    assert stored is not None
+    descriptor = build_descriptor(settings, stored)
+    assert descriptor.state == "deleting"
+    assert descriptor.body["vectors"] is None
+    assert validate_payload("KbDescriptor", descriptor.body) == []
+
+    stub_delete = _descriptor_stub(settings, "7", state="deleting")
+    from ktem.api.descriptor import retrieval_gate
+
+    with pytest.raises(GroveError) as deleting:
+        retrieval_gate(stub_delete, settings)
+    assert deleting.value.code == "not_found"
+    stub_provisioning = _descriptor_stub(settings, "7", state="provisioning")
+    with pytest.raises(GroveError) as provisioning:
+        retrieval_gate(stub_provisioning, settings)
+    assert provisioning.value.code == "kb_not_ready"
+    assert provisioning.value.retry_after_seconds == 2
+
+
+def test_worker_recovers_pending_tasks_and_retries_failures(kb_store_db):
+    settings = GroveApiSettings(api_key=API_KEY, kb_worker_enabled=False)
+    connection = sqlite3.connect(kb_store_db)
+    rows = [
+        (1, "provisioning", json.dumps({"grove_provisioning": True})),
+        (2, "deleting", json.dumps({"grove_deleting": True})),
+        (
+            3,
+            "both",
+            json.dumps({"grove_provisioning": True, "grove_deleting": True}),
+        ),
+    ]
+    for kb_id, name, config in rows:
+        connection.execute(
+            "INSERT INTO ktem__index VALUES (?, ?, ?, ?)",
+            (kb_id, name, "ktem.index.file.FileIndex", config),
+        )
+    connection.commit()
+    connection.close()
+
+    runner = _RecordingRunner()
+    worker = KbWorker(settings, runner=runner, poll_seconds=0.1)
+
+    assert worker.run_once() == 3
+    assert sorted(runner.provisioned) == ["1"]
+    assert sorted(runner.deleted) == ["2", "3"]
+    assert _kb_row(kb_store_db, "1")[2] == {}
+    assert worker.run_once() == 0
+
+    # A failing task leaves its flag set for the next pass (idempotent retry).
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "INSERT INTO ktem__index VALUES (4, 'retry', ?, ?)",
+        ("ktem.index.file.FileIndex", json.dumps({"grove_provisioning": True})),
+    )
+    connection.commit()
+    connection.close()
+    runner.provision_error = RuntimeError("storage down")
+    assert worker.run_once() == 0
+    assert _kb_row(kb_store_db, "4")[2] == {"grove_provisioning": True}
+    runner.provision_error = None
+    assert worker.run_once() == 1
+    assert "grove_provisioning" not in _kb_row(kb_store_db, "4")[2]
+
+
+def test_default_runner_creates_and_removes_tables_and_storage(
+    kb_store_db, tmp_path, monkeypatch
+):
+    from theflow.settings import settings as flowsettings
+
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "faiss")
+    monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path / "user_data"))
+    monkeypatch.setattr(
+        flowsettings,
+        "KH_FILESTORAGE_PATH",
+        str(tmp_path / "user_data" / "files"),
+    )
+    settings = GroveApiSettings(api_key=API_KEY, vector_backend="faiss")
+    row = create_index_row(
+        name="runner-test",
+        index_type="ktem.index.file.FileIndex",
+        config={"grove_provisioning": True},
+    )
+    runner = KbTaskRunner(settings)
+
+    runner.provision(row)
+    connection = sqlite3.connect(kb_store_db)
+    tables = {
+        name
+        for (name,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    connection.close()
+    assert {
+        f"index__{row.kb_id}__source",
+        f"index__{row.kb_id}__index",
+        f"index__{row.kb_id}__group",
+    } <= tables
+    assert (tmp_path / "user_data" / "files" / f"index_{row.kb_id}").is_dir()
+
+    # Simulate artifacts owned by the vector leg and file metadata.
+    semantica = tmp_path / "user_data" / "semantica"
+    (semantica / f"kh_index_{row.kb_id}").mkdir(parents=True)
+    (semantica / f"index_{row.kb_id}").mkdir(parents=True)
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "CREATE TABLE grove__files (file_id TEXT PRIMARY KEY, kb_id TEXT)"
+    )
+    connection.execute("INSERT INTO grove__files VALUES ('f1', ?)", (row.kb_id,))
+    connection.execute(
+        f"INSERT INTO index__{row.kb_id}__source (id) VALUES ('s1')"  # noqa: S608
+    )
+    connection.commit()
+    connection.close()
+
+    runner.delete(row)
+
+    connection = sqlite3.connect(kb_store_db)
+    remaining = {
+        name
+        for (name,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    file_rows = connection.execute("SELECT COUNT(*) FROM grove__files").fetchone()[0]
+    connection.close()
+    assert not (
+        remaining
+        & {
+            f"index__{row.kb_id}__source",
+            f"index__{row.kb_id}__index",
+            f"index__{row.kb_id}__group",
+        }
+    )
+    assert file_rows == 0
+    assert not (tmp_path / "user_data" / "files" / f"index_{row.kb_id}").exists()
+    assert not (semantica / f"kh_index_{row.kb_id}").exists()
+    assert not (semantica / f"index_{row.kb_id}").exists()
+
+
+def test_kb_worker_settings_default_to_enabled_with_env_override(monkeypatch):
+    monkeypatch.delenv("GROVE_KB_WORKER", raising=False)
+    monkeypatch.delenv("GROVE_KB_WORKER_POLL_SECONDS", raising=False)
+    default = GroveApiSettings.from_env()
+    assert default.kb_worker_enabled is True
+    assert default.kb_worker_poll_seconds == 2
+
+    monkeypatch.setenv("GROVE_KB_WORKER", "false")
+    monkeypatch.setenv("GROVE_KB_WORKER_POLL_SECONDS", "7")
+    disabled = GroveApiSettings.from_env()
+    assert disabled.kb_worker_enabled is False
+    assert disabled.kb_worker_poll_seconds == 7

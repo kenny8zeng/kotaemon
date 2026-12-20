@@ -143,6 +143,10 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 
 `GROVE_SERVE`：`all`（默认，Gradio）/ `ui` / `api`。不设时走 `all`，现有部署不受影响。
 
+知识库的创建/删除是异步的：接受请求后由 API 进程内置的 worker 线程完成建表/存储就绪与
+拆除（数据库里的 `grove_provisioning` / `grove_deleting` 标记就是队列，重启自动恢复，幂等可重入）。
+`GROVE_KB_WORKER=false` 可关闭该线程；`GROVE_KB_WORKER_POLL_SECONDS` 调轮询间隔（默认 2 秒）。
+
 镜像自带 `HEALTHCHECK`（`scripts/grove_healthcheck.py`），分别报告 sidecar、模型、reranker
 档位与各依赖；FalkorDB/Qdrant 不通即 unhealthy。
 
