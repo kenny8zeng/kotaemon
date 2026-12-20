@@ -1,5 +1,9 @@
 # Grove 应用接入指南
 
+> **契约版本提示**：仓库内 [`grove-openapi.yaml`](../grove-openapi.yaml) 已升级为 **v2**（`schema_version: "2"`，
+> 新增角色化 token、知识库/文档写端点与本体写入，见 [`docs/API_V2_DESIGN.md`](API_V2_DESIGN.md)）。
+> 本指南描述的是**当前已上线的 v1 只读实现**；v2 实现落地后本指南会随之更新。
+
 面向**应用项目组开发者**：把 Grove 知识库接进你自己的应用服务。看完即可动手；契约权威是
 [`grove-openapi.yaml`](../grove-openapi.yaml)（7 个只读端点）。**Grove 不能 import**，只能走
 HTTP（路径 A）或用 semantica 实例直连存储（路径 B）。

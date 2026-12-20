@@ -188,6 +188,10 @@ API 是机器对机器的面，鉴权（静态 Bearer token）、错误信封、
 （完整接入指南：两个入口、鉴权、端点表、状态与错误码、路径 A/B 选型与 semantica 实例用法），
 本文只写部署侧。
 
+> **契约版本提示**：`grove-openapi.yaml` 已升级为 **v2**（21 个 operation，新增角色化 token、知识库/文档写端点与本体写入；
+> 设计见 [docs/API_V2_DESIGN.md](docs/API_V2_DESIGN.md)）。当前服务端实现仍是 v1 只读契约；
+> `scripts/check_grove_api_schema.py --structure-only` 校验 spec 结构，默认比对在实现追上之前预期非 0。
+
 ### 鉴权与凭证
 
 单静态 Bearer token（每部署一个），`GROVE_API_KEY` 为空或短于 16 字符**拒绝启动**。

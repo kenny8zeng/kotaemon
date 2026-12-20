@@ -2,15 +2,17 @@ openapi: 3.1.0
 
 info:
   title: Grove Knowledge Base Service API
-  version: 1.0.0
-  summary: Read-only contract for consuming a Grove knowledge base from an application service.
+  version: 2.0.0
+  summary: >-
+    Read and write contract for consuming and operating Grove knowledge bases.
   description: |
     Grove is the knowledge-base infrastructure layer behind an application
     service. This API is the whole of the supported contract: an application
     service can list the knowledge bases it may use, read a machine-readable
-    **descriptor** for one of them, and either (path A) query Grove directly or
-    (path B) use the descriptor's coordinates to reach Qdrant / FalkorDB /
-    the ontology itself.
+    **descriptor** for one of them, retrieve and answer questions from it, and
+    (with the right role) upload documents, write an ontology and manage
+    tokens. It can also (path B) use the descriptor's coordinates to reach
+    Qdrant / FalkorDB / the ontology itself.
 
     ## The two integration paths
 
@@ -32,32 +34,131 @@ info:
     overrides what the descriptor says, and a caller that bypasses the
     descriptor is unsupported.
 
+    ## What changed in v2 (breaking changes vs. the read-only v1 contract)
+
+    v2 **replaces** v1 in place. The paths are unchanged (`/kbs/...`), there is
+    no `/v1` prefix to fall back to and no coexistence window: once a
+    deployment serves this contract, v1 is gone. `KbDescriptor.schema_version`
+    is `"2"`.
+
+    The changes a v1 client can observe:
+
+    - **Authentication is role-based.** Every token now carries a role
+      (`reader` | `writer` | `admin`) and an optional `kb_ids` scope; the
+      deployment's `GROVE_API_KEY` is the bootstrap **admin** token. New
+      `/auth/*` endpoints let an admin issue and revoke tokens and let any
+      token read its own identity. Read endpoints are unchanged for a reader
+      token, but writes now exist and a valid token with too small a role
+      answers **`403 forbidden`** (scope violations still answer `404`).
+    - **New write and management endpoints.** `POST`/`PATCH`/`DELETE /kbs`,
+      `GET`/`POST /kbs/{kb_id}/files`, `GET`/`DELETE
+      /kbs/{kb_id}/files/{file_id}`, `PUT /kbs/{kb_id}/ontology`, and the four
+      `/auth/*` endpoints. Paths keep the existing naming; nothing was renamed.
+    - **Two new knowledge-base states:** `provisioning` (creation accepted,
+      setup running) and `deleting` (teardown accepted, resource on its way
+      out). A client switching on `state` must handle them.
+    - **`KbDescriptor` gained two fields:** `index_type` and `doc_count`, and
+      its `schema_version` is now `"2"`.
+    - **Four new error codes:** `forbidden` (403), `conflict` (409),
+      `payload_too_large` (413), `unsupported_media_type` (415).
+      `upstream_unavailable` is documented as **503**; v1 listed it under the
+      `500` response while the service answered `503`. `invalid_request`,
+      `unauthorized`, `not_found`, `kb_rebuilding`, `kb_not_ready`,
+      `kb_version_stale`, `rate_limited` and `internal` keep their statuses
+      and meanings.
+    - **Schemas that were inline are now named** (`ErrorObject`,
+      `OntologyClassDefinition`, `OntologyPropertyDefinition`): no wire
+      change, only `$ref` targets.
+
+    Capabilities Grove still does not provide — triggering a rebuild,
+    extraction status, webhook push notifications, quota and usage — remain
+    **out** of the contract. See `future.md` next to this specification.
+
     ## Versioning
 
     - `info.version` (this document) is the **API version**. It changes only
-      with breaking changes; the path prefix carries the major version.
+      with breaking changes; v2 replaced v1 in place under the same `/kbs`
+      paths rather than adding a version prefix.
     - `schema_version` inside `KbDescriptor` is the **descriptor schema
-      version**. Additive fields bump it without any breaking change; a
-      caller must ignore fields it does not know.
+      version** (`"2"` in this contract). Additive fields bump it without any
+      breaking change; a caller must ignore fields it does not know.
     - `KbDescriptor.version` (integer) is the **knowledge base version**. It
       increments whenever anything the descriptor describes changes. A caller
       caches the descriptor and re-reads it when the version or the `ETag`
       changes.
+    - Enumerations (`KbState`, `ErrorObject.code`, `FileStatus`) may grow in
+      later additive releases. Treat an unknown enum member as a
+      future-compatible condition: do not crash, do not retry blindly, surface
+      the raw value.
 
-    ## Stability promise
+    ## Asynchronous resources
 
-    Everything documented here is intended to be stable. Capabilities Grove
-    does *not* yet provide (triggering reindex, extraction status, push
-    notifications) are deliberately absent rather than marked unstable; see
-    `future.md` next to this specification. Do not build against anything not
-    in this document.
+    Three operations are asynchronous by contract: creating a knowledge base,
+    deleting a knowledge base, and uploading/indexing a document.
 
-    ## Authentication
+    - `POST /kbs` answers `201` with the new `KbDescriptor` (state
+      `provisioning`, or already `ready` when setup finished before the
+      response) plus `Location` and `Retry-After`. Poll `GET /kbs/{kb_id}`
+      until `state` leaves `provisioning` (`ready`, or `degraded` when setup
+      failed and `state_reason` says why).
+    - `DELETE /kbs/{kb_id}` answers `202` with `state: deleting`; poll
+      `GET /kbs/{kb_id}` — it answers `200` with `state: deleting` until the
+      knowledge base is gone, then `404 not_found`, which is the completion
+      signal.
+    - `POST /kbs/{kb_id}/files` answers `202` with the file resource in
+      `pending`; poll `GET /kbs/{kb_id}/files/{file_id}` until `status` is
+      `ready` (with `chunk_count`) or `failed` (`status_reason` says why).
 
-    Every endpoint except `/health` requires a bearer token issued per
-    application service. A token is scoped to a set of knowledge base ids;
-    `GET /kbs` returns exactly that set, and any other `kb_id` answers 404
-    (not 403) so the token cannot be used to probe for existence.
+    Every asynchronous accept response carries `Retry-After` (seconds) as a
+    poll hint; honour it before the first poll and back off between polls.
+    `state` / `status` is the only authoritative progress signal — there is no
+    job id and no cancellation endpoint.
+
+    ## Authentication and authorisation
+
+    Every endpoint except the three public ones (`GET /health`,
+    `GET /openapi.json`, `GET /docs`) requires `Authorization: Bearer <token>`.
+
+    Two kinds of token exist:
+
+    - **Bootstrap token** — the deployment's `GROVE_API_KEY` environment
+      variable. It acts as a deployment-wide admin (`token_id: "bootstrap"`,
+      `role: "admin"`, `kb_ids: null` unless the deployment sets
+      `GROVE_KB_IDS`, which narrows its scope to that list — in that case it
+      is no longer an *unscoped* admin). It is always valid, is not listed by
+      `GET /auth/tokens` and cannot be revoked through the API; rotate it by
+      changing the environment variable and restarting the service.
+    - **Managed tokens** — created through `POST /auth/tokens` by an unscoped
+      admin. Each carries a `name`, a `role` and an optional `kb_ids` scope.
+      Grove stores only a hash; the plaintext is returned exactly once, in the
+      201 response of the creating call.
+
+    Roles are hierarchical:
+
+    - `reader` — `GET` reads, `search`, `chat`, ontology reads, file list and
+      file status.
+    - `writer` — `reader`, plus uploading and deleting documents.
+    - `admin` — `writer`, plus knowledge-base create/rename/delete, ontology
+      write and token management.
+
+    `kb_ids` is the scope: `null` means every knowledge base in this
+    deployment (including ones created later); an array means exactly those
+    ids. The rules:
+
+    - A `kb_id` outside the token's scope answers **`404 not_found`**, never
+      `403` — a `403` would confirm that the knowledge base exists. `GET /kbs`
+      returns exactly the token's scope.
+    - A `kb_id` inside the scope (or any id when `kb_ids` is `null`) with an
+      insufficient role answers **`403 forbidden`**. Scope is checked before
+      role, so an out-of-scope id still answers `404` and cannot be probed.
+    - Deployment-level operations — creating a knowledge base and managing
+      tokens — require an admin whose `kb_ids` is `null` (an **unscoped
+      admin**). A scoped admin answers `403 forbidden` with
+      `details.reason = "unscoped_admin_required"`, because it could otherwise
+      mint a deployment-wide token or a knowledge base outside its own scope.
+    - A missing, malformed, unknown or revoked token answers `401
+      unauthorized`.
+    - Omitted tokens are never defaulted: there is no anonymous read mode.
 
     Grove runs one deployment per customer, so isolation is a deployment
     property, not a request property: a token can never reach another
@@ -70,23 +171,39 @@ info:
     identifier: LicenseRef-Proprietary
 
 servers:
-  - url: https://grove.internal
+  - url: https://grove-api.example
     description: |
       Placeholder origin. Each customer runs its own Grove deployment, so the
       real origin is issued per customer and is never the same value twice.
       Treat the origin as configuration, not as a constant.
-  - url: http://localhost:7860
-    description: Local development instance (the Grove process itself).
+  - url: http://localhost:8081
+    description: Local development instance (the Grove API process itself).
 
 security:
   - bearerAuth: []
 
 tags:
+  - name: Operations
+    description: |
+      Liveness, the contract document and the interactive docs. Public by
+      design: no bearer token is required.
+  - name: Auth
+    description: |
+      Token identity, issuance and revocation. Any token may read its own
+      identity; issuing, listing and revoking tokens is admin-only and
+      requires an unscoped admin (`kb_ids: null`).
   - name: Knowledge bases
     description: |
-      Discovery and description. Start here: `GET /kbs` then
+      Discovery, description and lifecycle. Start here: `GET /kbs` then
       `GET /kbs/{kb_id}`. The descriptor is the only supported source of
-      truth for connection coordinates.
+      truth for connection coordinates. Creating, renaming and deleting a
+      knowledge base is admin-only; `POST` and `DELETE` are asynchronous.
+  - name: Files
+    description: |
+      Documents inside one knowledge base. Listing and status are readable by
+      any role; uploading and deleting need `writer`. Uploads are indexed
+      asynchronously (`status` moves `pending` → `indexing` → `ready` |
+      `failed`).
   - name: Retrieval
     description: |
       Path A querying. Both endpoints embed with the knowledge base's own
@@ -94,10 +211,9 @@ tags:
   - name: Ontology
     description: |
       The ontology that gates entity/relation extraction for this knowledge
-      base. Listed and fetched by version; exported in standard RDF formats so
-      a caller does not need Grove to interpret it.
-  - name: Operations
-    description: Liveness and readiness. Unauthenticated by design.
+      base. Listed and fetched by version, written whole with admin rights,
+      and exported in standard RDF formats so a caller does not need Grove to
+      interpret it.
 
 paths:
   /health:
@@ -121,11 +237,252 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
         "503":
-          description: Grove is running but a required dependency is unreachable.
+          description: >-
+            Grove is running but a required dependency is unreachable.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /openapi.json:
+    get:
+      tags: [Operations]
+      operationId: getOpenapiDocument
+      summary: Fetch this OpenAPI 3.1 contract
+      description: |
+        Returns this document as JSON, unauthenticated, so a client can
+        discover the contract at runtime from the API origin itself. The
+        content is the same contract as `grove-openapi.yaml` in the project
+        repository; if the two ever differ, the deployed `/openapi.json` is
+        what this deployment actually serves.
+      security: []
+      responses:
+        "200":
+          description: The OpenAPI 3.1 document for this deployment.
+          content:
+            application/json:
+              schema:
+                type: object
+                description: |
+                  The OpenAPI 3.1 document. Its shape is the OpenAPI
+                  specification, not a Grove schema.
+                additionalProperties: true
+
+  /docs:
+    get:
+      tags: [Operations]
+      operationId: getDocs
+      summary: Interactive API documentation (Swagger UI)
+      description: |
+        Serves a Swagger UI page for this contract. It is a convenience for
+        humans in a browser (it loads its assets from a public CDN); programs
+        should fetch `/openapi.json` instead.
+      security: []
+      responses:
+        "200":
+          description: An HTML page rendering this contract.
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /auth/whoami:
+    get:
+      tags: [Auth]
+      operationId: whoAmI
+      summary: Read the identity behind the presented token
+      description: |
+        Returns the token's id, display name, role and effective `kb_ids`
+        scope. Call it to discover what a token may do before attempting a
+        write, or to tell the bootstrap token (`token_id: "bootstrap"`,
+        `bootstrap: true`) apart from a token created through
+        `POST /auth/tokens`.
+
+        Every valid token, whatever its role, may call this endpoint; it is not
+        scoped to a knowledge base.
+      responses:
+        "200":
+          description: The identity of the presented token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WhoAmI"
+              examples:
+                readerToken:
+                  $ref: "#/components/examples/WhoAmIReader"
+                bootstrapToken:
+                  $ref: "#/components/examples/WhoAmIBootstrap"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+  /auth/tokens:
+    post:
+      tags: [Auth]
+      operationId: createToken
+      summary: Issue a new bearer token
+      description: |
+        Admin only, and the admin must be unscoped (`kb_ids: null`): a scoped
+        admin could otherwise mint a token that reaches knowledge bases outside
+        its own scope, so it answers `403 forbidden` with
+        `details.reason = "unscoped_admin_required"`.
+
+        The new token carries an explicit role and an optional `kb_ids` scope.
+        When `kb_ids` is omitted or `null` the token sees every knowledge base
+        in the deployment, including ones created later; when it is an array
+        every id must already exist and the list must not be empty. Token
+        names are labels and may repeat.
+
+        The plaintext token appears **exactly once** — in `token` of this 201
+        response. Grove stores only a hash, so there is no way to recover it
+        later; store it now or revoke it and create another. Revocation is
+        immediate: a revoked token answers `401 unauthorized` on its next
+        request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTokenRequest"
+            examples:
+              scopedReader:
+                summary: A reader scoped to two knowledge bases
+                value:
+                  name: "客服应用"
+                  role: "reader"
+                  kb_ids: ["2", "5"]
+              deploymentWriter:
+                summary: A writer over every knowledge base
+                value:
+                  name: "文档同步任务"
+                  role: "writer"
+                  kb_ids: null
+      responses:
+        "201":
+          description: |
+            The token was created. `token` is the only time the plaintext is
+            ever returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenIssued"
+              examples:
+                issuedToken:
+                  $ref: "#/components/examples/TokenIssued"
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：该操作需要更高角色（见端点说明）。"
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+    get:
+      tags: [Auth]
+      operationId: listTokens
+      summary: List managed tokens
+      description: |
+        Admin only, and the admin must be unscoped (`kb_ids: null`). Returns a
+        page of token metadata — never the plaintext and never a hash. The
+        deployment's bootstrap `GROVE_API_KEY` is not a managed token and is
+        not listed; rotate it through the deployment environment instead.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of token metadata, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenList"
+              examples:
+                twoTokens:
+                  summary: Two managed tokens
+                  value:
+                    items:
+                      - token_id: "tok_7f2a11"
+                        name: "客服应用"
+                        role: "reader"
+                        kb_ids: ["2", "5"]
+                        created_at: "2026-12-10T09:30:00+08:00"
+                      - token_id: "tok_4b90de"
+                        name: "文档同步任务"
+                        role: "writer"
+                        kb_ids: null
+                        created_at: "2026-12-12T15:02:11+08:00"
+                    next_cursor: null
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：该操作需要更高角色（见端点说明）。"
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+  /auth/tokens/{token_id}:
+    delete:
+      tags: [Auth]
+      operationId: deleteToken
+      summary: Revoke one managed token
+      description: |
+        Admin only, and the admin must be unscoped (`kb_ids: null`). Revokes a
+        managed token immediately: its next request answers `401
+        unauthorized`, and revocation cannot be undone (create a new token
+        instead). Revoking the token that is making the call is allowed and
+        takes effect immediately, so the `204` may be the last successful call
+        that token makes.
+
+        The bootstrap token is not revocable through the API: its id is the
+        literal `bootstrap`, and deleting it answers `409 conflict` with
+        `details.reason = "bootstrap_token"`. Rotate it by changing
+        `GROVE_API_KEY` and restarting. Any other unknown id answers `404
+        not_found`.
+      parameters:
+        - $ref: "#/components/parameters/TokenId"
+      responses:
+        "204":
+          description: The token was revoked. No body.
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：该操作需要更高角色（见端点说明）。"
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "token_id 不存在或不在作用域内。可能已被吊销；重新拉取 `GET /auth/tokens` 确认。"
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "请求与当前资源状态冲突（见 `details.reason`）。"
+          $ref: "#/components/responses/Conflict"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
 
   /kbs:
     get:
@@ -137,7 +494,10 @@ paths:
         connect. Fetch the descriptor for anything the caller intends to use.
 
         The list is exactly the token's scope. There is no "all knowledge
-        bases" view and no way to widen it from the client side.
+        bases" view and no way to widen it from the client side. Knowledge
+        bases still `provisioning` or `deleting` are included while they exist
+        (filter with `state` when only usable ones are wanted). Every role may
+        read this.
       parameters:
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Cursor"
@@ -156,7 +516,7 @@ paths:
                 $ref: "#/components/schemas/KbList"
               examples:
                 twoKbs:
-                  summary: Two usable knowledge bases
+                  summary: Two knowledge bases in the token's scope
                   value:
                     items:
                       - kb_id: "2"
@@ -175,17 +535,101 @@ paths:
                         version: 3
                     next_cursor: null
         "400":
-          description: "请求格式错误：请求体不符合 schema，或参数组合无效。按 `Error.code` 归类处理，不要重试。"
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
           $ref: "#/components/responses/BadRequest"
         "401":
-          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`；令牌过期请重新获取，不要用同一令牌重试。"
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
           $ref: "#/components/responses/Unauthorized"
         "429":
           description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
           $ref: "#/components/responses/TooManyRequests"
         "500":
-          description: "Grove 内部错误。可重试（幂等端点安全）；持续出现请携带 `X-Request-Id` 上报。"
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
           $ref: "#/components/responses/ServerError"
+
+    post:
+      tags: [Knowledge bases]
+      operationId: createKnowledgeBase
+      summary: Create a knowledge base (asynchronous)
+      description: |
+        Admin only, and the admin must be unscoped (`kb_ids: null`): a new
+        knowledge base cannot be inside an explicit `kb_ids` scope, so a scoped
+        admin answers `403 forbidden` with `details.reason =
+        "unscoped_admin_required"`.
+
+        Creation is asynchronous. A successful `201` means the knowledge base
+        exists and has been accepted for setup; its descriptor carries `state:
+        "provisioning"` while storage is allocated (or `state: "ready"` when
+        setup finished before the response was written). Poll `GET
+        /kbs/{kb_id}` until `state` leaves `provisioning`: `ready` is success,
+        `degraded` is a completed-but-partial setup whose `state_reason`
+        explains what failed (the knowledge base exists and can be inspected or
+        deleted, but retrieval answers `503 kb_not_ready` until an operator
+        fixes it). Honour `Retry-After` between polls.
+
+        Names are unique within a deployment: a name already used by any
+        existing knowledge base (including one still `deleting`) answers `409
+        conflict` with `details.field = "name"`. A caller retrying after a
+        timeout should reconcile with `GET /kbs` rather than re-posting blindly.
+
+        `index_type` selects the knowledge-base flavour and cannot be changed
+        afterwards; omit it to use `semantica`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateKbRequest"
+            examples:
+              semanticaKb:
+                summary: A Semantica knowledge base (vectors, graph, ontology)
+                value:
+                  name: "新品资料库"
+                  description: "新品规格、认证与上市时间"
+                  index_type: "semantica"
+              minimal:
+                summary: Only the name; defaults apply
+                value:
+                  name: "临时资料库"
+      responses:
+        "201":
+          description: |
+            The knowledge base was created. `state` is `provisioning` while
+            setup runs (poll `GET /kbs/{kb_id}`), or `ready` when setup
+            already completed.
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KbDescriptor"
+              examples:
+                provisioning:
+                  $ref: "#/components/examples/KbDescriptorProvisioning"
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：该操作需要更高角色（见端点说明）。"
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: "请求与当前资源状态冲突（见 `details.reason`）。"
+          $ref: "#/components/responses/Conflict"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+        "503":
+          description: "依赖服务不可用。指数退避重试；持续失败请带 `X-Request-Id`。"
+          $ref: "#/components/responses/UpstreamUnavailable"
 
   /kbs/{kb_id}:
     get:
@@ -196,8 +640,8 @@ paths:
         The descriptor is everything a caller needs to connect and use the
         knowledge base correctly: embedding model identity and dimension,
         vector collection coordinates, graph coordinates, ontology reference,
-        retrieval capabilities, credentials and the knowledge base's current
-        state.
+        retrieval capabilities, credentials, document count and the knowledge
+        base's current state.
 
         **Polling is the supported refresh mechanism.** The response carries an
         `ETag` and a monotonically increasing `version`. Re-read with
@@ -206,23 +650,24 @@ paths:
         minutes is right for this workload) and immediately after a query
         returns `kb_version_stale`.
 
-        A knowledge base in `rebuilding` state is still described (its
-        coordinates are valid) but `state` tells the caller to expect `503
-        kb_rebuilding` from the retrieval endpoints. `migration_pending` means
-        the stored vectors were built with a different embedding model than the
+        `state` tells the caller whether the knowledge base can be used right
+        now: `provisioning` (setup running, `vectors` may be null, retrieval
+        answers `503 kb_not_ready`), `rebuilding` (coordinates are valid but
+        retrieval answers `503 kb_rebuilding`), `migration_pending` (the stored
+        vectors were built with a different embedding model than the
         configured one — the coordinates are stale and **must not** be used for
-        path B until the rebuild completes.
+        path B until the rebuild completes), `degraded` (a leg is unreachable
+        or setup only partially completed — read `state_reason` and the leg
+        fields), `ready` (usable), `deleting` (teardown accepted; this endpoint
+        keeps answering `200` with `state: deleting` until the knowledge base
+        is gone and answers `404`).
+
+        `doc_count` counts every document attached to the knowledge base (all
+        file statuses), i.e. the total number of items `GET
+        /kbs/{kb_id}/files` would page through.
       parameters:
         - $ref: "#/components/parameters/KbId"
-        - name: If-None-Match
-          in: header
-          required: false
-          description: |
-            Send the `ETag` from a previous read. If nothing changed, Grove
-            answers `304 Not Modified` with no body.
-          schema:
-            type: string
-            examples: ['W/"kb-2-v7-9f3a1c"']
+        - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
           description: The knowledge base descriptor.
@@ -241,139 +686,705 @@ paths:
                 $ref: "#/components/schemas/KbDescriptor"
               examples:
                 readyQdrantFalkordb:
-                  summary: A ready knowledge base with direct access granted
-                  value:
-                    schema_version: "1"
-                    kb_id: "2"
-                    name: "售后政策知识库"
-                    description: "退货、保修、物流口径；供客服助手检索。"
-                    created_at: "2026-11-20T08:12:44+08:00"
-                    updated_at: "2026-12-04T10:31:02+08:00"
-                    version: 7
-                    etag: 'W/"kb-2-v7-9f3a1c"'
-                    state: "ready"
-                    state_reason: null
-                    embedding:
-                      provider: "api"
-                      model: "qwen3-embedding-4b"
-                      revision: null
-                    vectors:
-                      backend: "qdrant"
-                      endpoint: "http://qdrant.internal:6333"
-                      collection: "kh_index_2"
-                      dimension: 2560
-                      distance: "cosine"
-                      point_count: 4183
-                    graph:
-                      enabled: true
-                      backend: "falkordb"
-                      endpoint:
-                        host: "falkordb.internal"
-                        port: 6379
-                        tls: false
-                        username: null
-                      graph_name: "kh_index_2"
-                      node_label: "GroveChunk"
-                      schema_version: "grove-chunk-1"
-                      node_count: 4183
-                    ontology:
-                      enabled: true
-                      current_version_id: "ov_7f2a11"
-                      version_label: "2026-11-30"
-                      definition_url: "/kbs/2/ontology/versions/ov_7f2a11"
-                      formats: ["json", "turtle", "rdfxml", "json-ld"]
-                      class_count: 12
-                      property_count: 18
-                      updated_at: "2026-11-30T16:20:00+08:00"
-                    retrieval:
-                      modes: ["vector", "vector_rerank"]
-                      default_mode: "vector_rerank"
-                      default_top_k: 5
-                      max_top_k: 50
-                      max_query_length: 2000
-                      rerank:
-                        enabled: true
-                        backend: "onnx"
-                        model: "bge-reranker-base"
-                      supported_filters: ["file_ids", "metadata"]
-                    access:
-                      direct_access_allowed: true
-                      credential: "api_key"
-                      granted_legs: ["vector", "graph", "ontology"]
-                      notes: "Qdrant 与本服务同内网；graph 只读连接需用只读账号。"
+                  $ref: "#/components/examples/KbDescriptorReady"
                 pathsOnly:
-                  summary: A knowledge base where direct access is not granted
-                  value:
-                    schema_version: "1"
-                    kb_id: "5"
-                    name: "产品参数知识库"
-                    description: null
-                    created_at: "2026-11-28T14:02:10+08:00"
-                    updated_at: "2026-12-05T09:00:00+08:00"
-                    version: 3
-                    etag: 'W/"kb-5-v3-22b8d0"'
-                    state: "ready"
-                    state_reason: null
-                    embedding:
-                      provider: "local"
-                      model: "BAAI/bge-small-zh-v1.5"
-                      revision: null
-                    vectors:
-                      backend: "faiss"
-                      endpoint: null
-                      collection: "kh_index_5"
-                      dimension: 512
-                      distance: "cosine"
-                      point_count: 902
-                    graph:
-                      enabled: false
-                      backend: null
-                      endpoint: null
-                      graph_name: null
-                      node_label: null
-                      schema_version: null
-                      node_count: 0
-                    ontology:
-                      enabled: false
-                      current_version_id: null
-                      version_label: null
-                      definition_url: null
-                      formats: []
-                      class_count: 0
-                      property_count: 0
-                      updated_at: null
-                    retrieval:
-                      modes: ["vector", "vector_rerank"]
-                      default_mode: "vector"
-                      default_top_k: 5
-                      max_top_k: 50
-                      max_query_length: 2000
-                      rerank:
-                        enabled: false
-                        backend: null
-                        model: null
-                      supported_filters: ["file_ids"]
-                    access:
-                      direct_access_allowed: false
-                      credential: null
-                      granted_legs: []
-                      notes: "向量在 faiss 本地文件里，没有可直连的端点。"
+                  $ref: "#/components/examples/KbDescriptorCollection"
+                provisioning:
+                  $ref: "#/components/examples/KbDescriptorProvisioning"
         "304":
           description: "Nothing changed since the supplied `ETag`. No body."
           headers:
             ETag:
               $ref: "#/components/headers/ETag"
         "401":
-          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`；令牌过期请重新获取，不要用同一令牌重试。"
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
           $ref: "#/components/responses/Unauthorized"
         "404":
-          description: "知识库或本体版本不存在。可能已被删除，或 kb_id 拼写错误；重新拉取列表确认。"
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
           $ref: "#/components/responses/NotFound"
         "429":
           description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
           $ref: "#/components/responses/TooManyRequests"
         "500":
-          description: "Grove 内部错误。可重试（幂等端点安全）；持续出现请携带 `X-Request-Id` 上报。"
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+    patch:
+      tags: [Knowledge bases]
+      operationId: updateKnowledgeBase
+      summary: Rename or re-describe a knowledge base
+      description: |
+        Admin only (the knowledge base must be in scope). Changes only the
+        human-facing metadata; content, coordinates and `index_type` are not
+        touched by this endpoint. A successful change bumps the descriptor
+        `version` and `ETag` like any other descriptor change.
+
+        Allowed in every state except `deleting` (a deleting knowledge base
+        answers `404 not_found`). At least one of `name` or `description` must
+        be present; an empty update is `400 invalid_request`. `description:
+        null` clears the description; an omitted `description` leaves it
+        unchanged.
+
+        Pass `expected_version` to make the update conditional: when it does
+        not match the current knowledge base version the write is refused with
+        `409 kb_version_stale` and nothing changes. Re-read the descriptor and
+        retry once.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateKbRequest"
+            examples:
+              rename:
+                summary: Rename with an optimistic-concurrency guard
+                value:
+                  name: "售后政策知识库（新版）"
+                  expected_version: 7
+              clearDescription:
+                summary: Clear the description, leave the name alone
+                value:
+                  description: null
+      responses:
+        "200":
+          description: The updated knowledge base descriptor.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KbDescriptor"
+              examples:
+                renamed:
+                  $ref: "#/components/examples/KbDescriptorRenamed"
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：只有 `admin` 角色可以修改知识库。"
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "乐观并发冲突：版本或 `ETag` 不符。重读描述对象后重试一次。"
+          $ref: "#/components/responses/VersionConflict"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+    delete:
+      tags: [Knowledge bases]
+      operationId: deleteKnowledgeBase
+      summary: Delete a knowledge base (asynchronous)
+      description: |
+        Admin only (the knowledge base must be in scope). Accepts teardown and
+        answers `202` immediately; the removal of documents, vectors, graph and
+        index row happens asynchronously.
+
+        The response body carries `state: "deleting"`. `GET /kbs/{kb_id}`
+        keeps answering `200` with `state: "deleting"` while teardown runs, and
+        answers `404 not_found` once the knowledge base is gone — **that 404 is
+        the completion signal**. While `deleting`, retrieval and file endpoints
+        answer `404 not_found`, and `PATCH` / `PUT` answer `404 not_found` too.
+
+        Deleting a knowledge base that is already `deleting` answers `202` with
+        the same body (idempotent), so a caller that retried after a timeout
+        sees the same accepted state instead of an error. Deleting a knowledge
+        base that does not exist (or is out of scope) answers `404 not_found`.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+      responses:
+        "202":
+          description: >-
+            Teardown was accepted. Poll `GET /kbs/{kb_id}` until it answers
+            `404`.
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KbDeletion"
+              examples:
+                accepted:
+                  summary: Deletion accepted
+                  value:
+                    kb_id: "5"
+                    state: "deleting"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：只有 `admin` 角色可以删除知识库。"
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+  /kbs/{kb_id}/files:
+    get:
+      tags: [Files]
+      operationId: listKnowledgeBaseFiles
+      summary: List the documents of one knowledge base
+      description: |
+        Reader and above. Returns a page of file resources in creation order
+        (`created_at` ascending, `file_id` as tie-break). `status` is the
+        per-file indexing status; `chunk_count` is the number of chunks
+        currently retrievable from that document.
+
+        Readable in every state except `deleting` (which answers `404
+        not_found`); in `provisioning` the list is empty. Poll the single-file
+        endpoint — not this list — while waiting for one upload to finish.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of file resources.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileList"
+              examples:
+                twoFiles:
+                  summary: One indexed file and one still indexing
+                  value:
+                    kb_id: "2"
+                    items:
+                      - file_id: "0a8b8dd8-0aec-4e79-983a-098ad91059b3"
+                        file_name: "04-售后维修示例.md"
+                        content_type: "text/markdown"
+                        size_bytes: 18324
+                        status: "ready"
+                        status_reason: null
+                        chunk_count: 42
+                        created_at: "2026-12-18T09:10:00+08:00"
+                        updated_at: "2026-12-18T09:11:12+08:00"
+                        indexed_at: "2026-12-18T09:11:12+08:00"
+                      - file_id: "5d1c0a77-6c3e-4b1d-9f7a-2b2a0f6a9d10"
+                        file_name: "05-常见问题示例.md"
+                        content_type: "text/markdown"
+                        size_bytes: 5210
+                        status: "indexing"
+                        status_reason: null
+                        chunk_count: 0
+                        created_at: "2026-12-19T10:05:30+08:00"
+                        updated_at: "2026-12-19T10:05:31+08:00"
+                        indexed_at: null
+                    next_cursor: null
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+    post:
+      tags: [Files]
+      operationId: uploadKnowledgeBaseFile
+      summary: Upload a document for indexing (asynchronous)
+      description: |
+        Writer and above. Uploads one document as `multipart/form-data` with a
+        single required `file` part. The upload is accepted with `202` and
+        indexed asynchronously: the response is the file resource in `pending`,
+        and the caller polls `GET /kbs/{kb_id}/files/{file_id}` until `status`
+        reaches `ready` (with `chunk_count` > 0) or `failed` (`status_reason`
+        says why). Honour `Retry-After` between polls.
+
+        Re-uploading the same filename or the same bytes creates a second,
+        independent file — deduplication is not part of this contract. A caller
+        retrying after an ambiguous timeout should list `GET
+        /kbs/{kb_id}/files` and reconcile instead of uploading twice.
+
+        The knowledge base must be ready for writes: `provisioning`,
+        `migration_pending` and vectorless `degraded` answer `503 kb_not_ready`;
+        `rebuilding` answers `503 kb_rebuilding`; `deleting` answers `404
+        not_found`. Oversized uploads answer `413 payload_too_large` (with
+        `details.max_bytes`); document types the deployment's loaders do not
+        support answer `415 unsupported_media_type` (with
+        `details.content_type`) instead of being accepted and failing later.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/FileUpload"
+      responses:
+        "202":
+          description: |
+            The upload was accepted and will be indexed asynchronously. The
+            body is the file resource in `pending`.
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileObject"
+              examples:
+                accepted:
+                  summary: A markdown file accepted for indexing
+                  value:
+                    file_id: "5d1c0a77-6c3e-4b1d-9f7a-2b2a0f6a9d10"
+                    file_name: "05-常见问题示例.md"
+                    content_type: "text/markdown"
+                    size_bytes: 5210
+                    status: "pending"
+                    status_reason: null
+                    chunk_count: 0
+                    created_at: "2026-12-19T10:05:30+08:00"
+                    updated_at: "2026-12-19T10:05:30+08:00"
+                    indexed_at: null
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：上传文档需要 `writer` 或 `admin` 角色（`reader` 会被拒绝）。"
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: "上传体超过本部署允许的大小上限（`details.max_bytes`）。不要原样重试；裁剪或拆分文档。"
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          description: "文档类型不受支持（`details.content_type`）。换成受支持格式后重试。"
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+        "503":
+          description: "暂不可用：按 `Retry-After` 重试，或对 `upstream_unavailable` 指数退避。"
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /kbs/{kb_id}/files/{file_id}:
+    get:
+      tags: [Files]
+      operationId: getKnowledgeBaseFile
+      summary: Read one document's indexing status
+      description: |
+        Reader and above. The single-file status object: `status` (`pending` →
+        `indexing` → `ready` | `failed`), `status_reason` when failed, and
+        `chunk_count` once indexed. Poll this after a `202` upload; honour
+        `Retry-After`.
+
+        A `failed` file is terminal for that upload: the reason is in
+        `status_reason` (human-readable, do not parse), and retrying means
+        deleting the file and uploading again. `404 not_found` when the file
+        or the knowledge base does not exist, when the knowledge base is out of
+        scope, or while the knowledge base is `deleting`.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+        - $ref: "#/components/parameters/FileId"
+      responses:
+        "200":
+          description: The file resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileObject"
+              examples:
+                indexing:
+                  summary: Still being chunked and embedded
+                  value:
+                    file_id: "5d1c0a77-6c3e-4b1d-9f7a-2b2a0f6a9d10"
+                    file_name: "05-常见问题示例.md"
+                    content_type: "text/markdown"
+                    size_bytes: 5210
+                    status: "indexing"
+                    status_reason: null
+                    chunk_count: 0
+                    created_at: "2026-12-19T10:05:30+08:00"
+                    updated_at: "2026-12-19T10:05:31+08:00"
+                    indexed_at: null
+                ready:
+                  summary: Indexed and retrievable
+                  value:
+                    file_id: "0a8b8dd8-0aec-4e79-983a-098ad91059b3"
+                    file_name: "04-售后维修示例.md"
+                    content_type: "text/markdown"
+                    size_bytes: 18324
+                    status: "ready"
+                    status_reason: null
+                    chunk_count: 42
+                    created_at: "2026-12-18T09:10:00+08:00"
+                    updated_at: "2026-12-18T09:11:12+08:00"
+                    indexed_at: "2026-12-18T09:11:12+08:00"
+                failed:
+                  summary: Indexing failed; the reason is in status_reason
+                  value:
+                    file_id: "c7e4f1a2-7a90-4a55-8b5e-9a1d2c3b4e5f"
+                    file_name: "扫描件-返修单.pdf"
+                    content_type: "application/pdf"
+                    size_bytes: 24576
+                    status: "failed"
+                    status_reason: >-
+                      no extractable text: the PDF appears to be image-only and
+                      OCR is not enabled
+                    chunk_count: 0
+                    created_at: "2026-12-19T09:40:00+08:00"
+                    updated_at: "2026-12-19T09:40:09+08:00"
+                    indexed_at: null
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: "文件或知识库不存在、不在作用域内或正在 `deleting`（不区分）。"
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+    delete:
+      tags: [Files]
+      operationId: deleteKnowledgeBaseFile
+      summary: Delete one document and its indexed data
+      description: |
+        Writer and above. Removes one document and everything indexed from it
+        (chunks, vectors and chunk graph nodes) synchronously: `204` means the
+        removal is complete and a subsequent `GET` answers `404`. Deleting a
+        file that is still `pending` or `indexing` cancels it.
+
+        Deleting a file that is already gone answers `404 not_found`; a retried
+        DELETE converges by treating that 404 as already-deleted.
+
+        The knowledge base must be ready for writes: `rebuilding` answers `503
+        kb_rebuilding`; `provisioning`, `migration_pending` and vectorless
+        `degraded` answer `503 kb_not_ready`; `deleting` answers `404
+        not_found`.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+        - $ref: "#/components/parameters/FileId"
+      responses:
+        "204":
+          description: The document and its indexed data were removed. No body.
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：删除文档需要 `writer` 或 `admin` 角色（`reader` 会被拒绝）。"
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "文件或知识库不存在、不在作用域内或正在 `deleting`（不区分）。"
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+        "503":
+          description: "暂不可用：按 `Retry-After` 重试，或对 `upstream_unavailable` 指数退避。"
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /kbs/{kb_id}/ontology:
+    put:
+      tags: [Ontology]
+      operationId: putOntology
+      summary: Replace the ontology as a new version
+      description: |
+        Admin only (the knowledge base must be in scope). Replaces the knowledge
+        base's ontology with the supplied document and records it as a new
+        version with `source: "imported"`; older versions stay readable through
+        the version endpoints. The new version's `version_label` is taken from
+        `document.version` — pass a date-like string there if a readable label
+        is wanted.
+
+        JSON only: the body is the stored ontology document (`name`, `base_uri`,
+        `classes`, `properties`, optional `competency_questions`, optional
+        `version`). RDF serialisations remain export-only through `GET
+        /kbs/{kb_id}/ontology/versions/{version_id}`. Validation is strict
+        about the document shape: a malformed document answers `400
+        invalid_request` with the offending field in `details` and writes
+        nothing.
+
+        Pass `If-Match` with the `ETag` of `GET /kbs/{kb_id}` to make the write
+        conditional: a mismatch answers `409 kb_version_stale` and leaves the
+        ontology untouched.
+
+        This endpoint changes the definition, not the already-indexed chunks:
+        re-extracting entities with the new ontology is an operator-triggered
+        rebuild, which is deliberately not part of this contract. The knowledge
+        base must be `ready`; `rebuilding` answers `503 kb_rebuilding`, other
+        non-ready states `503 kb_not_ready`, `deleting` answers `404 not_found`.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OntologyDocument"
+            examples:
+              aftersales:
+                summary: An ontology replacing the previous definition
+                value:
+                  name: "AftersalesPolicy"
+                  base_uri: "https://grove.example.org/ontology/aftersales/"
+                  version: "2026-12-19"
+                  classes:
+                    - name: "ReturnRequest"
+                      label: "退货申请"
+                      comment: "客户提交的退货请求"
+                    - name: "TimeWindow"
+                      label: "时限"
+                      comment: "以天为单位的期限"
+                    - name: "ShippingFee"
+                      label: "运费"
+                      comment: "配送或退货运费"
+                  properties:
+                    - name: "hasReturnWindow"
+                      label: "退货期限"
+                      domain: ["ReturnRequest"]
+                      range: ["TimeWindow"]
+                      comment: "退货申请受时限约束"
+                    - name: "hasReturnShippingFee"
+                      label: "退货运费"
+                      domain: ["ReturnRequest"]
+                      range: ["ShippingFee"]
+                      comment: "退货申请产生的运费"
+                    - name: "coversShippingFee"
+                      label: "承担运费"
+                      domain: ["TimeWindow"]
+                      range: ["ShippingFee"]
+                      comment: "时限口径决定运费由谁承担"
+                  competency_questions:
+                    - "退货的运费由谁承担？"
+                    - "退货期限是多少天？"
+      responses:
+        "201":
+          description: The new ontology version, now in force.
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OntologyVersionSummary"
+              examples:
+                newVersion:
+                  summary: The imported version recorded as current
+                  value:
+                    version_id: "ov_9a3c47"
+                    version_label: "2026-12-19"
+                    created_at: "2026-12-19T11:20:00+08:00"
+                    is_current: true
+                    class_count: 3
+                    property_count: 3
+                    source: "imported"
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "角色权限不足：仅 `admin` 角色可以写入本体（`reader`、`writer` 会被拒绝）。"
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "乐观并发冲突：版本或 `ETag` 不符。重读描述对象后重试一次。"
+          $ref: "#/components/responses/VersionConflict"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+        "503":
+          description: "暂不可用：按 `Retry-After` 重试，或对 `upstream_unavailable` 指数退避。"
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /kbs/{kb_id}/ontology/versions:
+    get:
+      tags: [Ontology]
+      operationId: listOntologyVersions
+      summary: List ontology versions
+      description: |
+        Newest first. Extraction results are tied to the ontology version that
+        produced them, so a caller doing graph analysis should pin a version
+        rather than always taking the latest. Every role may read this; a
+        knowledge base that is `deleting` answers `404 not_found`, and one with
+        no ontology yet returns an empty page.
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of ontology version summaries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OntologyVersionList"
+              examples:
+                twoVersions:
+                  summary: Two versions of an aftersales ontology
+                  value:
+                    kb_id: "2"
+                    items:
+                      - version_id: "ov_7f2a11"
+                        version_label: "2026-11-30"
+                        created_at: "2026-11-30T16:20:00+08:00"
+                        is_current: true
+                        class_count: 12
+                        property_count: 18
+                        source: "generated"
+                      - version_id: "ov_5c0e02"
+                        version_label: "2026-11-22"
+                        created_at: "2026-11-22T11:05:00+08:00"
+                        is_current: false
+                        class_count: 9
+                        property_count: 13
+                        source: "generated"
+                    next_cursor: null
+        "400":
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
+
+  /kbs/{kb_id}/ontology/versions/{version_id}:
+    get:
+      tags: [Ontology]
+      operationId: getOntologyVersion
+      summary: Fetch one ontology version in a standard RDF format
+      description: |
+        Returns the ontology definition itself. `GET /kbs/{kb_id}` deliberately
+        returns only a *reference* to this endpoint: an ontology is large, it
+        changes on its own schedule, and inlining it would make the descriptor
+        both bloated and stale.
+
+        Default format is `turtle`. `rdfxml` and `json-ld` are the same content
+        in other serialisations — pick whichever your triplestore or editor
+        prefers, and do not parse the JSON form of the descriptor to
+        reconstruct it.
+
+        The `json` format is Grove's stored form (the operator-editable
+        document), which is what the extraction pipeline consumes and what
+        `PUT /kbs/{kb_id}/ontology` accepts. Prefer an RDF format unless you
+        are reproducing Grove's own extraction behaviour.
+
+        `version_id` may be the literal `current`. Every role may read this;
+        `404 not_found` when the knowledge base or version does not exist, is
+        out of scope, or the knowledge base is `deleting`. A format the
+        deployment cannot produce answers `406` (with `code:
+        invalid_request`).
+      parameters:
+        - $ref: "#/components/parameters/KbId"
+        - $ref: "#/components/parameters/VersionId"
+        - name: format
+          in: query
+          required: false
+          description: Serialisation of the ontology.
+          schema:
+            type: string
+            enum: ["turtle", "rdfxml", "json-ld", "json"]
+            default: "turtle"
+      responses:
+        "200":
+          description: The ontology in the requested format.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            text/turtle:
+              schema:
+                type: string
+              examples:
+                turtle:
+                  summary: Turtle serialisation
+                  value: |
+                    @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                    @prefix : <https://grove.example.org/ontology/aftersales/> .
+                    :ReturnRequest a owl:Class ; rdfs:label "退货申请" .
+            application/rdf+xml:
+              schema:
+                type: string
+            application/ld+json:
+              schema:
+                type: object
+                additionalProperties: true
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OntologyDocument"
+        "401":
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
+          $ref: "#/components/responses/NotFound"
+        "406":
+          description: >-
+            The requested `format` is not available for this version. Check
+            `ontology.formats` in the descriptor before asking for a
+            serialisation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
           $ref: "#/components/responses/ServerError"
 
   /kbs/{kb_id}/search:
@@ -395,9 +1406,11 @@ paths:
         reranker's relevance score when reranking ran). Use it to rank within
         one response; use `mode` and `reranked_by` to know what it means.
 
-        When the knowledge base is mid-rebuild this returns `503
-        kb_rebuilding` with `Retry-After`, rather than partial or stale
-        results.
+        Every role may search. When the knowledge base is `provisioning`,
+        `rebuilding`, `migration_pending` or `degraded` without vectors this
+        returns `503 kb_rebuilding` or `503 kb_not_ready` with `Retry-After`,
+        rather than partial or stale results. A `deleting` knowledge base
+        answers `404 not_found`.
       parameters:
         - $ref: "#/components/parameters/KbId"
       requestBody:
@@ -413,7 +1426,7 @@ paths:
                   query: "退货的运费由谁承担？"
                   top_k: 5
               rerankAndScope:
-                summary: Reranked, limited to two documents
+                summary: Reranked, limited to one document
                 value:
                   query: "偏远地区配送要加收多少运费？"
                   top_k: 8
@@ -461,26 +1474,26 @@ paths:
                     degraded: false
                     took_ms: 412
         "400":
-          description: "请求格式错误：请求体不符合 schema，或参数组合无效。按 `Error.code` 归类处理，不要重试。"
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
           $ref: "#/components/responses/BadRequest"
         "401":
-          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`；令牌过期请重新获取，不要用同一令牌重试。"
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
           $ref: "#/components/responses/Unauthorized"
         "404":
-          description: "知识库或本体版本不存在。可能已被删除，或 kb_id 拼写错误；重新拉取列表确认。"
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
           $ref: "#/components/responses/NotFound"
         "409":
-          description: "知识库当前状态不允许该操作（如正在重建索引、本体未发布）。等待状态变为 ready 后重试。"
+          description: "乐观并发冲突：版本或 `ETag` 不符。重读描述对象后重试一次。"
           $ref: "#/components/responses/VersionConflict"
         "429":
           description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
           $ref: "#/components/responses/TooManyRequests"
-        "503":
-          description: "依赖服务不可用（Qdrant / FalkorDB / 模型服务）。按 `Retry-After` 重试；这是暂时状态。"
-          $ref: "#/components/responses/NotReady"
         "500":
-          description: "Grove 内部错误。可重试（幂等端点安全）；持续出现请携带 `X-Request-Id` 上报。"
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
           $ref: "#/components/responses/ServerError"
+        "503":
+          description: "暂不可用：按 `Retry-After` 重试，或对 `upstream_unavailable` 指数退避。"
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /kbs/{kb_id}/chat:
     post:
@@ -500,6 +1513,12 @@ paths:
         Answers can be slow (retrieval plus a model call). Clients should use a
         timeout of at least 120 seconds and must treat a timeout as unknown
         outcome, not as a failure — the answer may still cost tokens.
+
+        Every role may chat. State gating matches `/search`: `503
+        kb_rebuilding` / `503 kb_not_ready` with `Retry-After` while the
+        knowledge base cannot answer, `404 not_found` while `deleting`, `503
+        upstream_unavailable` when the answer model is not configured or
+        unreachable.
       parameters:
         - $ref: "#/components/parameters/KbId"
       requestBody:
@@ -538,7 +1557,7 @@ paths:
                     kb_id: "2"
                     kb_version: 7
                     query: "保外维修怎么收费？"
-                    answer: "保外维修先检测后报价，检测费 50 元；若接受报价，检测费折抵维修费。报价确认后 7 天内可选择放弃维修，逾期视为同意。"
+                    answer: "保外维修先检测后报价，检测费 50 元；接受报价则检测费折抵维修费，7 天内可放弃维修。"
                     citations:
                       - index: 1
                         chunk_id: "vec_3"
@@ -547,6 +1566,7 @@ paths:
                         page_label: ""
                         score: 0.881
                         quote: "保外维修先检测后报价，检测费 50 元，若用户接受报价则检测费折抵维修费。"
+                        text: null
                       - index: 2
                         chunk_id: "vec_4"
                         file_id: "db168d62-c48e-4e68-b83a-a49adabe3f4e"
@@ -554,168 +1574,32 @@ paths:
                         page_label: ""
                         score: 0.512
                         quote: null
+                        text: null
                     grounded: true
                     model: "qwen3.8-27b"
                     degraded: false
                     took_ms: 3140
         "400":
-          description: "请求格式错误：请求体不符合 schema，或参数组合无效。按 `Error.code` 归类处理，不要重试。"
+          description: "请求格式错误：字段/参数不符合 schema 或无效。不要原样重试。"
           $ref: "#/components/responses/BadRequest"
         "401":
-          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`；令牌过期请重新获取，不要用同一令牌重试。"
+          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`。"
           $ref: "#/components/responses/Unauthorized"
         "404":
-          description: "知识库或本体版本不存在。可能已被删除，或 kb_id 拼写错误；重新拉取列表确认。"
+          description: "不存在或不在该 token 的作用域内（不区分，防探测）。重拉列表确认。"
           $ref: "#/components/responses/NotFound"
         "409":
-          description: "知识库当前状态不允许该操作（如正在重建索引、本体未发布）。等待状态变为 ready 后重试。"
+          description: "乐观并发冲突：版本或 `ETag` 不符。重读描述对象后重试一次。"
           $ref: "#/components/responses/VersionConflict"
         "429":
           description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
           $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: "Grove 内部错误。幂等端点可退避重试；持续出现请携带 `X-Request-Id` 上报。"
+          $ref: "#/components/responses/ServerError"
         "503":
-          description: "依赖服务不可用（Qdrant / FalkorDB / 模型服务）。按 `Retry-After` 重试；这是暂时状态。"
-          $ref: "#/components/responses/NotReady"
-        "500":
-          description: "Grove 内部错误。可重试（幂等端点安全）；持续出现请携带 `X-Request-Id` 上报。"
-          $ref: "#/components/responses/ServerError"
-
-  /kbs/{kb_id}/ontology/versions:
-    get:
-      tags: [Ontology]
-      operationId: listOntologyVersions
-      summary: List ontology versions
-      description: |
-        Newest first. Extraction results are tied to the ontology version that
-        produced them, so a caller doing graph analysis should pin a version
-        rather than always taking the latest.
-      parameters:
-        - $ref: "#/components/parameters/KbId"
-        - $ref: "#/components/parameters/Limit"
-        - $ref: "#/components/parameters/Cursor"
-      responses:
-        "200":
-          description: A page of ontology version summaries.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OntologyVersionList"
-              examples:
-                twoVersions:
-                  summary: Two versions of an aftersales ontology
-                  value:
-                    kb_id: "2"
-                    items:
-                      - version_id: "ov_7f2a11"
-                        version_label: "2026-11-30"
-                        created_at: "2026-11-30T16:20:00+08:00"
-                        is_current: true
-                        class_count: 12
-                        property_count: 18
-                        source: "generated"
-                      - version_id: "ov_5c0e02"
-                        version_label: "2026-11-22"
-                        created_at: "2026-11-22T11:05:00+08:00"
-                        is_current: false
-                        class_count: 9
-                        property_count: 13
-                        source: "generated"
-                    next_cursor: null
-        "401":
-          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`；令牌过期请重新获取，不要用同一令牌重试。"
-          $ref: "#/components/responses/Unauthorized"
-        "404":
-          description: "知识库或本体版本不存在。可能已被删除，或 kb_id 拼写错误；重新拉取列表确认。"
-          $ref: "#/components/responses/NotFound"
-        "429":
-          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
-          $ref: "#/components/responses/TooManyRequests"
-        "500":
-          description: "Grove 内部错误。可重试（幂等端点安全）；持续出现请携带 `X-Request-Id` 上报。"
-          $ref: "#/components/responses/ServerError"
-
-  /kbs/{kb_id}/ontology/versions/{version_id}:
-    get:
-      tags: [Ontology]
-      operationId: getOntologyVersion
-      summary: Fetch one ontology version in a standard RDF format
-      description: |
-        Returns the ontology definition itself. `GET /kbs/{kb_id}` deliberately
-        returns only a *reference* to this endpoint: an ontology is large, it
-        changes on its own schedule, and inlining it would make the descriptor
-        both bloated and stale.
-
-        Default format is `turtle`. `rdfxml` and `json-ld` are the same content
-        in other serialisations — pick whichever your triplestore or editor
-        prefers, and do not parse the JSON form of the descriptor to
-        reconstruct it.
-
-        The `json` format is Grove's stored form (the operator-editable
-        document), which is what the extraction pipeline consumes. Prefer an
-        RDF format unless you are reproducing Grove's own extraction behaviour.
-      parameters:
-        - $ref: "#/components/parameters/KbId"
-        - name: version_id
-          in: path
-          required: true
-          description: "Version id, or the literal `current`."
-          schema:
-            type: string
-            examples: ["ov_7f2a11", "current"]
-        - name: format
-          in: query
-          required: false
-          description: Serialisation of the ontology.
-          schema:
-            type: string
-            enum: ["turtle", "rdfxml", "json-ld", "json"]
-            default: "turtle"
-      responses:
-        "200":
-          description: The ontology in the requested format.
-          headers:
-            ETag:
-              $ref: "#/components/headers/ETag"
-          content:
-            text/turtle:
-              schema:
-                type: string
-              examples:
-                turtle:
-                  summary: Turtle serialisation
-                  value: |
-                    @prefix owl: <http://www.w3.org/2002/07/owl#> .
-                    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-                    @prefix : <https://grove.example.org/ontology/aftersales/> .
-                    :ReturnRequest a owl:Class ; rdfs:label "退货申请" .
-            application/rdf+xml:
-              schema:
-                type: string
-            application/ld+json:
-              schema:
-                type: object
-                additionalProperties: true
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OntologyDocument"
-        "401":
-          description: "缺少或无效的凭证。检查 `Authorization: Bearer <token>`；令牌过期请重新获取，不要用同一令牌重试。"
-          $ref: "#/components/responses/Unauthorized"
-        "404":
-          description: "知识库或本体版本不存在。可能已被删除，或 kb_id 拼写错误；重新拉取列表确认。"
-          $ref: "#/components/responses/NotFound"
-        "406":
-          description: "The requested `format` is not available for this version."
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        "429":
-          description: "触发限流。按 `Retry-After` 头等待后重试，并使用指数退避。"
-          $ref: "#/components/responses/TooManyRequests"
-        "500":
-          description: "Grove 内部错误。可重试（幂等端点安全）；持续出现请携带 `X-Request-Id` 上报。"
-          $ref: "#/components/responses/ServerError"
+          description: "暂不可用：按 `Retry-After` 重试，或对 `upstream_unavailable` 指数退避。"
+          $ref: "#/components/responses/ServiceUnavailable"
 
 components:
   securitySchemes:
@@ -723,16 +1607,46 @@ components:
       type: http
       scheme: bearer
       description: |
-        Static bearer token issued per application service, e.g.
-        `Authorization: Bearer grove_sk_<opaque>`.
+        Bearer token, e.g. `Authorization: Bearer grove_sk_<opaque>`.
 
         Chosen over OAuth2/JWT because Grove runs one deployment per customer:
-        there is no third-party delegation, no user context and no token
-        exchange to model. A static token is one secret to rotate, and rotation
-        is an operator action, not a protocol.
+        there is no third-party delegation and no token exchange to model. A
+        static token is one secret to rotate, and rotation is an operator
+        action, not a protocol.
 
-        Tokens are stored hashed. A token carries a `kb_ids` scope; `GET /kbs`
-        returns exactly that scope.
+        Two kinds of token are accepted:
+
+        - the deployment's bootstrap token, configured with the
+          `GROVE_API_KEY` environment variable. It carries `role: "admin"` and
+          `kb_ids: null` (every knowledge base), answers `token_id: "bootstrap"`
+          in `GET /auth/whoami`, is not listed by `GET /auth/tokens` and cannot
+          be revoked through the API — rotate it by changing the environment
+          variable and restarting. `GROVE_KB_IDS` may still narrow the
+          bootstrap token's scope; when set, the bootstrap token is scoped and
+          therefore no longer an *unscoped* admin for token management and
+          knowledge-base creation;
+        - tokens created through `POST /auth/tokens`, each with an explicit
+          `name`, `role` (`reader` | `writer` | `admin`) and optional `kb_ids`
+          scope. Grove stores only a hash of the plaintext; the plaintext is
+          returned exactly once, in the 201 response that created it.
+
+        Authorisation rules, in the order they are applied:
+
+        1. Authenticate: a missing, malformed, unknown or revoked token answers
+           `401 unauthorized`.
+        2. Scope: for a route with a `kb_id`, an id outside the token's
+           `kb_ids` scope (when that scope is not `null`) answers `404
+           not_found`, never `403` — a `403` would confirm the knowledge base
+           exists.
+        3. Role: an insufficient role for the route answers `403 forbidden`.
+           Roles are hierarchical: `admin` > `writer` > `reader`.
+        4. Resource: a knowledge base or file that does not exist answers `404
+           not_found` with the same shape as an out-of-scope id.
+
+        Deployment-level routes (creating a knowledge base, managing tokens)
+        require an **unscoped admin**: `role: "admin"` with `kb_ids: null`. A
+        scoped admin answers `403 forbidden` with `details.reason =
+        "unscoped_admin_required"`.
 
   parameters:
     KbId:
@@ -746,6 +1660,38 @@ components:
         type: string
         pattern: "^[A-Za-z0-9_-]{1,64}$"
         examples: ["2", "5", "9901"]
+    FileId:
+      name: file_id
+      in: path
+      required: true
+      description: |
+        Document identifier returned by `POST /kbs/{kb_id}/files` (or listed by
+        `GET /kbs/{kb_id}/files`). Unique within a knowledge base; not reused
+        after deletion.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{1,64}$"
+        examples: ["0a8b8dd8-0aec-4e79-983a-098ad91059b3"]
+    TokenId:
+      name: token_id
+      in: path
+      required: true
+      description: |
+        Token identifier from `POST /auth/tokens` or `GET /auth/tokens`. The
+        literal `bootstrap` names the deployment's `GROVE_API_KEY`, which is
+        not revocable through the API.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{1,64}$"
+        examples: ["tok_7f2a11"]
+    VersionId:
+      name: version_id
+      in: path
+      required: true
+      description: "Version id, or the literal `current`."
+      schema:
+        type: string
+        examples: ["ov_7f2a11", "current"]
     Limit:
       name: limit
       in: query
@@ -760,52 +1706,132 @@ components:
       name: cursor
       in: query
       required: false
-      description: "Opaque pagination cursor from a previous response's `next_cursor`."
+      description: >-
+        Opaque pagination cursor from a previous response's `next_cursor`.
       schema:
         type: string
         examples: ["eyJvZmZzZXQiOjUwfQ"]
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: |
+        Send the `ETag` from a previous read. If nothing changed, Grove
+        answers `304 Not Modified` with no body.
+      schema:
+        type: string
+        examples: ['W/"kb-2-v7-9f3a1c"']
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: |
+        Optional optimistic-concurrency guard: the `ETag` from a previous
+        `GET /kbs/{kb_id}`. If the knowledge base has changed since that read,
+        the write is refused with `409 kb_version_stale` and nothing is
+        written.
+      schema:
+        type: string
+        examples: ['W/"kb-2-v7-9f3a1c"']
 
   headers:
     ETag:
       description: |
         Opaque validator for this representation. Send it back as
-        `If-None-Match` to get a `304` when nothing changed. Do not parse it;
-        the quoted string format is not part of the contract.
+        `If-None-Match` to get a `304` when nothing changed (or as `If-Match`
+        to make a write conditional). Do not parse it; the quoted string format
+        is not part of the contract.
       schema:
         type: string
         examples: ['W/"kb-2-v7-9f3a1c"']
+    Location:
+      description: |
+        Relative path of the resource this response accepted or created. For
+        asynchronous operations it is the resource to poll.
+      schema:
+        type: string
+        examples: ["/kbs/2/files/0a8b8dd8-0aec-4e79-983a-098ad91059b3"]
+    RetryAfter:
+      description: |
+        Poll or retry hint in seconds. Present on asynchronous accept responses
+        as the recommended delay before the first poll.
+      schema:
+        type: integer
+        minimum: 0
+        examples: [2]
 
   responses:
     BadRequest:
       description: |
         The request is malformed or a parameter is out of range. `code` is
-        `invalid_request`.
+        `invalid_request`. Do not retry unchanged; `details` names the
+        offending field when there is one.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
     Unauthorized:
       description: |
-        Missing, malformed, expired or revoked bearer token. `code` is
-        `unauthorized`.
+        Missing, malformed, unknown or revoked bearer token. `code` is
+        `unauthorized`. Retrying with the same token will not help.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Forbidden:
+      description: |
+        The token is valid and the knowledge base is in its scope (or the route
+        is not knowledge-base scoped), but the token's role is not enough.
+        `code` is `forbidden`. An out-of-scope `kb_id` answers `404`, never
+        `403`; an unscoped-admin requirement reports `details.reason =
+        "unscoped_admin_required"`.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
     NotFound:
       description: |
-        No such knowledge base (or ontology version) **within this token's
-        scope**. Returned instead of `403` so a token cannot probe for
-        knowledge bases it may not use. `code` is `not_found`.
+        No such knowledge base, file or token **within this token's scope**.
+        Returned instead of `403` so a token cannot probe for resources it may
+        not use. `code` is `not_found`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Conflict:
+      description: |
+        The request conflicts with the current state of the resource (for
+        example a knowledge-base name already in use, or an attempt to revoke
+        the bootstrap token). `code` is `conflict`; `details.reason` says
+        which conflict. Fix the cause and retry.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
     VersionConflict:
       description: |
-        The caller's cached view is stale: `expected_version` did not match the
-        knowledge base's current version. Re-read the descriptor and retry once.
-        `code` is `kb_version_stale`.
+        The caller's cached view is stale: `expected_version` (or `If-Match`)
+        did not match the knowledge base's current version, and the write was
+        not applied. Re-read the descriptor and retry once. `code` is
+        `kb_version_stale`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    PayloadTooLarge:
+      description: |
+        The upload exceeds the deployment's size limit. `code` is
+        `payload_too_large`; `details.max_bytes` is the limit. Retrying the
+        same body will not help.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    UnsupportedMediaType:
+      description: |
+        The uploaded document's type is not supported by this deployment's
+        loaders. `code` is `unsupported_media_type`; `details.content_type` is
+        the refused type. Convert the document and retry.
       content:
         application/json:
           schema:
@@ -823,15 +1849,18 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
-    NotReady:
+    ServiceUnavailable:
       description: |
-        The knowledge base cannot serve retrieval right now. `code` is
-        `kb_rebuilding` (vectors are being rebuilt against a new embedding
-        model) or `kb_not_ready` (no usable vectors yet). Honour `Retry-After`;
-        trust `KbDescriptor.state` over repeated polling.
+        Cannot serve right now: the knowledge base is `rebuilding` (`code:
+        kb_rebuilding`), not ready (`code: kb_not_ready`), or a dependency is
+        unavailable (`code: upstream_unavailable`). Honour `Retry-After` when
+        present and trust `KbDescriptor.state` over repeated polling.
       headers:
         Retry-After:
-          description: Seconds to wait before retrying.
+          description: |
+            Seconds to wait before retrying. Present for `kb_rebuilding` and
+            `kb_not_ready`; absent for `upstream_unavailable` (use exponential
+            backoff).
           schema:
             type: integer
             examples: [60]
@@ -839,35 +1868,369 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
+    UpstreamUnavailable:
+      description: |
+        A dependency this operation needs (storage leg, model gateway, indexer)
+        is unavailable. `code` is `upstream_unavailable`. Retry with
+        exponential backoff; no `Retry-After` is issued for this code.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
     ServerError:
       description: |
-        Unexpected server-side failure. `code` is `internal` or
-        `upstream_unavailable` (a storage leg or the model gateway failed).
-        Safe to retry idempotent requests with backoff.
+        Unexpected server-side failure. `code` is `internal`. Safe to retry
+        idempotent requests with backoff; if it persists, report it with the
+        `request_id`.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
 
   schemas:
+    # --- scalar schemas ---------------------------------------------------
     KbState:
       type: string
       description: |
         Lifecycle state of a knowledge base. A caller must check this before
-        using coordinates.
+        using coordinates or calling retrieval/write endpoints.
 
+        - `provisioning` — created and being set up (storage allocation, index
+          row). Not usable yet: retrieval and file writes answer `503
+          kb_not_ready`; `vectors` may be null. Poll `GET /kbs/{kb_id}` until
+          it leaves this state.
         - `ready` — usable; coordinates are valid and complete.
         - `rebuilding` — a rebuild is running. Coordinates are valid, but
-          retrieval answers `503 kb_rebuilding` and content is changing.
+          retrieval and non-metadata writes answer `503 kb_rebuilding` and
+          content is changing.
         - `migration_pending` — stored vectors were built with a different
           embedding model than the configured one. **Coordinates are stale**;
-          do not use path B and do not reuse cached vectors.
-        - `degraded` — a storage leg is unreachable. Vector search may work
-          while the graph leg does not; check `graph.enabled` and
-          `graph.node_count` and read the per-leg state.
-      enum: ["ready", "rebuilding", "migration_pending", "degraded"]
+          do not use path B and do not reuse cached vectors; retrieval answers
+          `503 kb_not_ready`.
+        - `degraded` — a leg is unreachable, or provisioning finished only
+          partially. Retrieval proceeds with `degraded: true` when vectors are
+          present, otherwise answers `503 kb_not_ready`; check `state_reason`,
+          `graph.enabled` and `vectors.point_count`.
+        - `deleting` — deletion was accepted and teardown is running.
+          `GET /kbs/{kb_id}` keeps answering `200` with this state until the
+          knowledge base is gone (then `404`); retrieval, file and write
+          endpoints answer `404 not_found`.
+
+        Transitions: `provisioning` → `ready` | `degraded` | `deleting`;
+        `ready` ↔ `rebuilding`; `ready` / `rebuilding` / `degraded` →
+        `migration_pending` → `rebuilding` → `ready`; any state → `deleting`
+        → (resource removed, `404`).
+      enum:
+        [provisioning, ready, rebuilding, migration_pending, degraded, deleting]
       examples: ["ready"]
 
+    FileStatus:
+      type: string
+      description: |
+        Indexing status of one document. A caller polls
+        `GET /kbs/{kb_id}/files/{file_id}` until the status is terminal.
+
+        - `pending` — upload accepted and stored; not yet picked up by the
+          indexer.
+        - `indexing` — being parsed, chunked, embedded and written to the
+          vector (and graph) legs.
+        - `ready` — indexed; `chunk_count` is the number of retrievable chunks.
+        - `failed` — indexing did not complete; `status_reason` says why.
+          Terminal for this upload: delete the file and upload again to retry.
+
+        Transitions: `pending` → `indexing` → `ready` | `failed`.
+      enum: ["pending", "indexing", "ready", "failed"]
+      examples: ["ready"]
+
+    TokenRole:
+      type: string
+      description: |
+        Capability level of a bearer token. Roles are hierarchical:
+        `reader` ⊂ `writer` ⊂ `admin`.
+
+        - `reader` — read descriptors and file metadata, `search`, `chat`,
+          read the ontology.
+        - `writer` — everything `reader` can do, plus upload and delete files.
+        - `admin` — everything `writer` can do, plus create/rename/delete
+          knowledge bases, write the ontology and manage tokens.
+      enum: ["reader", "writer", "admin"]
+      examples: ["reader"]
+
+    # --- errors and health ------------------------------------------------
+    ErrorObject:
+      type: object
+      description: |
+        The error payload. Every field is always present on a non-2xx
+        response; clients should read `code` and `request_id` and treat
+        `message` as display text for a human.
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+          description: |
+            Stable error code. See the enum for the full set; new codes may be
+            added, so treat an unknown code as `internal`.
+          enum:
+            - invalid_request
+            - unauthorized
+            - forbidden
+            - not_found
+            - conflict
+            - kb_version_stale
+            - payload_too_large
+            - unsupported_media_type
+            - rate_limited
+            - kb_rebuilding
+            - kb_not_ready
+            - upstream_unavailable
+            - internal
+          examples: ["kb_rebuilding"]
+        message:
+          type: string
+          description: Human-readable explanation. Not stable; do not parse.
+          examples: ["知识库正在按新的 embedding 模型重建，预计 8 分钟后可用。"]
+        request_id:
+          type: string
+          description: |
+            Correlation id for this request. Include it when reporting a
+            problem; Grove logs it on the server side.
+          examples: ["req_01J8Z3K5M2"]
+        retry_after_seconds:
+          type: [integer, "null"]
+          description: |
+            Seconds to wait before retrying, for transient codes
+            (`kb_rebuilding`, `kb_not_ready`, `rate_limited`), mirroring the
+            `Retry-After` header. Null for codes where retrying the same
+            request will not help.
+          examples: [60, null]
+        details:
+          type: [object, "null"]
+          description: |
+            Optional machine-readable detail, e.g. which field was invalid or
+            which conflict occurred. Shape varies by code; absent when there is
+            nothing to add.
+          additionalProperties: true
+          examples:
+            - field: "top_k"
+              max: 50
+      additionalProperties: false
+
+    ErrorEnvelope:
+      type: object
+      description: |
+        The single error shape for every non-2xx response. `code` is stable and
+        machine-readable; `message` is for humans and may change. Branch on
+        `code`, never on `message`.
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorObject"
+      additionalProperties: false
+
+    HealthStatus:
+      type: object
+      description: |
+        Process liveness plus per-dependency reachability. Deliberately coarse:
+        it answers "can this deployment serve requests at all", not "is this
+        knowledge base usable".
+      required: [status, version, checks]
+      properties:
+        status:
+          type: string
+          description: |
+            `ok` when every enabled dependency is reachable; `degraded` when a
+            non-essential one is not; `error` when a required one is not.
+          enum: ["ok", "degraded", "error"]
+          examples: ["ok"]
+        version:
+          type: string
+          description: Grove build version.
+          examples: ["2.0.0"]
+        checks:
+          type: object
+          description: |
+            Per-component result. Values are `ok`, `degraded`, `error` or
+            `disabled`.
+          additionalProperties:
+            type: string
+            enum: ["ok", "degraded", "error", "disabled"]
+          examples:
+            - qdrant: "ok"
+              falkordb: "ok"
+              embedding: "ok"
+              reranker: "degraded"
+
+    # --- auth -------------------------------------------------------------
+    WhoAmI:
+      type: object
+      description: |
+        The identity behind the presented bearer token. `kb_ids: null` means
+        every knowledge base in the deployment (including ones created later);
+        an array is the exact set the token may reach. `bootstrap: true` marks
+        the deployment's `GROVE_API_KEY` (not a managed token, not revocable
+        through the API).
+      required: [token_id, name, role, kb_ids, bootstrap]
+      properties:
+        token_id:
+          type: string
+          description: |
+            Token identifier. `bootstrap` for the deployment's `GROVE_API_KEY`;
+            otherwise the id returned when the token was created.
+          examples: ["tok_7f2a11", "bootstrap"]
+        name:
+          type: string
+          description: >-
+            Display name — the label given at creation, or a fixed label for the
+            bootstrap token.
+          examples: ["客服应用", "GROVE_API_KEY"]
+        role:
+          $ref: "#/components/schemas/TokenRole"
+        kb_ids:
+          type: [array, "null"]
+          description: |
+            Effective scope. `null` means every knowledge base in this
+            deployment; an array is exactly those ids. Never an expanded list
+            for an unrestricted token, because knowledge bases created later
+            are included automatically.
+          items:
+            type: string
+          examples:
+            - ["2", "5"]
+            - null
+        bootstrap:
+          type: boolean
+          description: >-
+            Whether this is the deployment's `GROVE_API_KEY` rather than a
+            managed token.
+          examples: [false, true]
+      additionalProperties: false
+
+    CreateTokenRequest:
+      type: object
+      description: |
+        A token to issue. `kb_ids` omitted or `null` grants every knowledge base
+        in the deployment; an array restricts the token to exactly those ids
+        (every id must already exist, the array must not be empty). Names are
+        labels and may repeat.
+      required: [name, role]
+      properties:
+        name:
+          type: string
+          description: Human-readable label for this token.
+          minLength: 1
+          maxLength: 80
+          examples: ["客服应用"]
+        role:
+          $ref: "#/components/schemas/TokenRole"
+        kb_ids:
+          type: [array, "null"]
+          description: |
+            Knowledge bases this token may reach. Omit or pass `null` for all
+            (including future ones); pass an explicit non-empty array of
+            existing ids to restrict.
+          minItems: 1
+          items:
+            type: string
+            pattern: "^[A-Za-z0-9_-]{1,64}$"
+          examples:
+            - ["2", "5"]
+            - null
+      additionalProperties: false
+
+    TokenIssued:
+      type: object
+      description: |
+        A freshly issued token. `token` is the plaintext bearer token and is
+        returned **only here, once**: Grove stores just a hash, so it cannot be
+        recovered later. `kb_ids: null` means every knowledge base in the
+        deployment.
+      required: [token_id, name, role, kb_ids, created_at, token]
+      properties:
+        token_id:
+          type: string
+          description: >-
+            Identifier of the new token, usable in `/auth/tokens/{token_id}`.
+          examples: ["tok_7f2a11"]
+        name:
+          type: string
+          description: Display name — the label given at creation.
+          examples: ["客服应用"]
+        role:
+          $ref: "#/components/schemas/TokenRole"
+        kb_ids:
+          type: [array, "null"]
+          description: >-
+            Scope: `null` means every knowledge base, an array means exactly
+            those ids.
+          items:
+            type: string
+          examples:
+            - ["2", "5"]
+            - null
+        created_at:
+          type: string
+          format: date-time
+          description: Creation timestamp with offset.
+          examples: ["2026-12-10T09:30:00+08:00"]
+        token:
+          type: string
+          description: |
+            The plaintext bearer token. Returned once and never again — copy it
+            now; if it is lost, revoke the token and create another.
+          examples: ["grove_sk_example_a1b2c3d4e5f60718293a4b5c6d7e8f90"]
+      additionalProperties: false
+
+    TokenSummary:
+      type: object
+      description: |
+        Metadata of one managed token. Never includes the plaintext or a hash.
+        `kb_ids: null` means every knowledge base in the deployment.
+      required: [token_id, name, role, kb_ids, created_at]
+      properties:
+        token_id:
+          type: string
+          description: Token identifier, usable in `/auth/tokens/{token_id}`.
+          examples: ["tok_7f2a11"]
+        name:
+          type: string
+          description: Display name — the label given at creation.
+          examples: ["客服应用"]
+        role:
+          $ref: "#/components/schemas/TokenRole"
+        kb_ids:
+          type: [array, "null"]
+          description: >-
+            Scope: `null` means every knowledge base, an array means exactly
+            those ids.
+          items:
+            type: string
+          examples:
+            - ["2", "5"]
+            - null
+        created_at:
+          type: string
+          format: date-time
+          description: Creation timestamp with offset.
+          examples: ["2026-12-10T09:30:00+08:00"]
+      additionalProperties: false
+
+    TokenList:
+      type: object
+      description: A page of managed token metadata, newest first.
+      required: [items]
+      properties:
+        items:
+          type: array
+          description: Token metadata in this page.
+          items:
+            $ref: "#/components/schemas/TokenSummary"
+        next_cursor:
+          type: [string, "null"]
+          description: >-
+            Pass as `cursor` to get the next page; null on the last page.
+          examples: [null]
+
+    # --- knowledge bases --------------------------------------------------
     KbSummary:
       type: object
       description: |
@@ -925,6 +2288,84 @@ components:
             last page.
           examples: [null]
 
+    CreateKbRequest:
+      type: object
+      description: |
+        A knowledge base to create. `index_type` selects the flavour and cannot
+        be changed afterwards: `semantica` (the default) is a Semantica-backed
+        knowledge base with vectors, graph and ontology; `collection` is a plain
+        file collection with vectors only (no graph, no ontology).
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: >-
+            Human-readable name; unique within the deployment (including
+            knowledge bases still `deleting`).
+          minLength: 1
+          maxLength: 120
+          examples: ["新品资料库"]
+        description:
+          type: [string, "null"]
+          description: Optional description; null when unset.
+          maxLength: 2000
+          examples: ["新品规格、认证与上市时间"]
+        index_type:
+          type: string
+          description: |
+            Knowledge-base flavour. `semantica` (default) — Semantica
+            collection: vector leg plus graph leg and ontology.
+            `collection` — plain file collection: vector leg only
+            (`graph.enabled` and `ontology.enabled` will be false).
+          enum: ["semantica", "collection"]
+          default: "semantica"
+          examples: ["semantica"]
+      additionalProperties: false
+
+    UpdateKbRequest:
+      type: object
+      description: |
+        Metadata changes to apply to a knowledge base. At least one of `name` or
+        `description` must be present; omitting `description` leaves it
+        unchanged, `description: null` clears it. `expected_version` makes the
+        update conditional.
+      properties:
+        name:
+          type: string
+          description: New human-readable name; unique within the deployment.
+          minLength: 1
+          maxLength: 120
+          examples: ["售后政策知识库（新版）"]
+        description:
+          type: [string, "null"]
+          description: New description; null clears it.
+          maxLength: 2000
+          examples: ["退货、保修、物流口径；供客服助手检索。", null]
+        expected_version:
+          type: [integer, "null"]
+          description: |
+            Optimistic concurrency guard: when set and not equal to the current
+            knowledge base version the update is refused with `409
+            kb_version_stale` and nothing changes.
+          minimum: 1
+          examples: [7]
+      additionalProperties: false
+
+    KbDeletion:
+      type: object
+      description: |
+        The accepted teardown of a knowledge base. Always carries `state:
+        "deleting"`; poll `GET /kbs/{kb_id}` until it answers `404`.
+      required: [kb_id, state]
+      properties:
+        kb_id:
+          type: string
+          description: Knowledge base whose teardown was accepted.
+          examples: ["5"]
+        state:
+          $ref: "#/components/schemas/KbState"
+      additionalProperties: false
+
     KbDescriptor:
       type: object
       description: |
@@ -945,6 +2386,8 @@ components:
         - version
         - etag
         - state
+        - index_type
+        - doc_count
         - embedding
         - vectors
         - graph
@@ -956,8 +2399,9 @@ components:
           type: string
           description: |
             Descriptor schema version. Additive changes bump this without
-            breaking existing callers; ignore unknown fields.
-          examples: ["1"]
+            breaking existing callers; ignore unknown fields. `"2"` in this
+            contract.
+          examples: ["2"]
         kb_id:
           type: string
           description: Knowledge base identifier.
@@ -984,8 +2428,9 @@ components:
           type: integer
           description: |
             Knowledge base version. Increments whenever any field of this
-            descriptor changes, including rebuild state transitions. A caller
-            caches by `version` and treats a change as "refresh everything".
+            descriptor changes, including state transitions and ontology
+            writes. A caller caches by `version` and treats a change as
+            "refresh everything".
           minimum: 1
           examples: [7]
         etag:
@@ -1002,6 +2447,19 @@ components:
             Human-readable explanation when `state` is not `ready`; null
             otherwise. Intended for logs and operator display, not control flow.
           examples: [null, "embedding model changed, rebuilding 4183 vectors"]
+        index_type:
+          type: string
+          description: Knowledge-base flavour chosen at creation; never changes.
+          enum: ["semantica", "collection"]
+          examples: ["semantica"]
+        doc_count:
+          type: integer
+          description: |
+            Number of documents attached to this knowledge base, counting every
+            file status (`pending`, `indexing`, `ready`, `failed`) — the number
+            of items `GET /kbs/{kb_id}/files` would page through. 0 when empty.
+          minimum: 0
+          examples: [4]
         embedding:
           $ref: "#/components/schemas/EmbeddingInfo"
         vectors:
@@ -1011,7 +2469,8 @@ components:
           description: |
             Measured vector leg of this deployment's configured backend. Null
             when that backend holds no leg to measure for this knowledge base
-            (no such collection or store directory exists).
+            (no such collection or store directory exists, or the knowledge
+            base is still `provisioning`).
         graph:
           $ref: "#/components/schemas/GraphLeg"
         ontology:
@@ -1079,7 +2538,7 @@ components:
             Base URL of the vector store, usable as `QdrantClient(url=...)`.
             Null when this leg has no directly reachable endpoint or when
             direct access is not granted.
-          examples: ["http://qdrant.internal:6333", null]
+          examples: ["https://qdrant.example:6333", null]
         collection:
           type: string
           description: |
@@ -1121,13 +2580,13 @@ components:
         host:
           type: string
           description: Hostname or IP.
-          examples: ["falkordb.internal"]
+          examples: ["graph.example"]
         port:
           type: integer
           description: Port (the RESP port, not a web UI port).
           minimum: 1
           maximum: 65535
-          examples: [6333, 6379]
+          examples: [6379]
         tls:
           type: boolean
           description: Whether the connection must use TLS.
@@ -1232,7 +2691,8 @@ components:
           examples: ["ov_7f2a11", null]
         version_label:
           type: [string, "null"]
-          description: Operator-facing label for the current version (often a date).
+          description: >-
+            Operator-facing label for the current version (often a date).
           examples: ["2026-11-30", null]
         definition_url:
           type: [string, "null"]
@@ -1255,7 +2715,8 @@ components:
             - []
         class_count:
           type: integer
-          description: Number of classes in the current ontology; 0 when not enabled.
+          description: >-
+            Number of classes in the current ontology; 0 when not enabled.
           minimum: 0
           examples: [12]
         property_count:
@@ -1266,7 +2727,8 @@ components:
         updated_at:
           type: [string, "null"]
           format: date-time
-          description: When the current version was established; null when not enabled.
+          description: >-
+            When the current version was established; null when not enabled.
           examples: ["2026-11-30T16:20:00+08:00", null]
       additionalProperties: false
 
@@ -1315,7 +2777,8 @@ components:
           examples: [50]
         max_query_length:
           type: integer
-          description: Longest accepted query, in characters. Longer queries are rejected.
+          description: >-
+            Longest accepted query, in characters. Longer queries are rejected.
           minimum: 1
           examples: [2000]
         rerank:
@@ -1324,17 +2787,14 @@ components:
           type: array
           description: |
             Filters this knowledge base honours. `file_ids` restricts retrieval
-            to specific documents (the usual way to scope a query);
-            `metadata` allows arbitrary payload-key equality filters.
+            to specific documents (the usual way to scope a query); a request
+            using a filter that is not listed here is refused with `400`, not
+            silently ignored.
           items:
             type: string
-            # Only what the service actually honours. `metadata` is deliberately
-            # absent: it is defined in the request schema so the field is not a
-            # free-form escape hatch, but answering it would mean pretending to
-            # filter, so a request using it is refused with 400.
             enum: ["file_ids"]
           examples:
-            - ["file_ids", "metadata"]
+            - ["file_ids"]
       additionalProperties: false
 
     RerankCapability:
@@ -1409,9 +2869,125 @@ components:
         notes:
           type: [string, "null"]
           description: Operator note about access conditions; null when none.
-          examples: ["Qdrant 与本服务同内网；graph 只读连接需用只读账号。"]
+          examples:
+            [
+              "Qdrant 与 Grove 处于同一信任域；graph 只读连接需用只读账号。",
+              null,
+            ]
       additionalProperties: false
 
+    # --- files -------------------------------------------------------------
+    FileObject:
+      type: object
+      description: |
+        One document attached to a knowledge base, with its indexing status.
+        `status` moves `pending` → `indexing` → `ready` | `failed`; poll
+        `GET /kbs/{kb_id}/files/{file_id}` until it is terminal.
+      required:
+        - file_id
+        - file_name
+        - size_bytes
+        - status
+        - chunk_count
+        - created_at
+        - updated_at
+      properties:
+        file_id:
+          type: string
+          description: Document identifier, unique within the knowledge base.
+          examples: ["0a8b8dd8-0aec-4e79-983a-098ad91059b3"]
+        file_name:
+          type: string
+          description: Original filename as uploaded.
+          examples: ["04-售后维修示例.md"]
+        content_type:
+          type: [string, "null"]
+          description: |
+            Declared media type of the upload, when the client supplied one;
+            null when unknown. Informational — Grove may detect a different
+            type while parsing.
+          examples: ["text/markdown", "application/pdf", null]
+        size_bytes:
+          type: integer
+          description: Size of the uploaded document in bytes.
+          minimum: 0
+          examples: [18324]
+        status:
+          $ref: "#/components/schemas/FileStatus"
+        status_reason:
+          type: [string, "null"]
+          description: |
+            Human-readable explanation when `status` is `failed`; null
+            otherwise. Intended for logs and operator display, not control
+            flow.
+          examples:
+            [null, "no extractable text: the PDF appears to be image-only"]
+        chunk_count:
+          type: integer
+          description: |
+            Number of chunks currently retrievable from this document. 0 until
+            `status` is `ready` (and 0 for a `failed` file).
+          minimum: 0
+          examples: [42]
+        created_at:
+          type: string
+          format: date-time
+          description: When the upload was accepted.
+          examples: ["2026-12-18T09:10:00+08:00"]
+        updated_at:
+          type: string
+          format: date-time
+          description: >-
+            Last change to this file's record (including status transitions).
+          examples: ["2026-12-18T09:11:12+08:00"]
+        indexed_at:
+          type: [string, "null"]
+          format: date-time
+          description: When indexing finished successfully; null before `ready`.
+          examples: ["2026-12-18T09:11:12+08:00", null]
+      additionalProperties: false
+
+    FileList:
+      type: object
+      description: >-
+        A page of file resources for one knowledge base, in creation order.
+      required: [kb_id, items]
+      properties:
+        kb_id:
+          type: string
+          description: Knowledge base the files belong to.
+          examples: ["2"]
+        items:
+          type: array
+          description: File resources in this page, oldest first.
+          items:
+            $ref: "#/components/schemas/FileObject"
+        next_cursor:
+          type: [string, "null"]
+          description: >-
+            Pass as `cursor` for the next page; null on the last page.
+          examples: [null]
+
+    FileUpload:
+      type: object
+      description: |
+        The multipart body of an upload: exactly one `file` part, which carries
+        the document bytes and its filename. The part's filename (not a
+        separate form field) becomes `file_name`; the part's Content-Type
+        becomes `content_type` when supplied.
+      required: [file]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: |
+            The document to index. Its filename supplies `file_name`; its
+            Content-Type supplies `content_type`. Formats this deployment's
+            loaders do not support are refused with `415 unsupported_media_type`
+            before anything is stored.
+      additionalProperties: false
+
+    # --- retrieval ---------------------------------------------------------
     SearchRequest:
       type: object
       description: |
@@ -1488,11 +3064,12 @@ components:
           type: object
           description: |
             Payload key/value equality filters, ANDed. Only meaningful when
-            `metadata` is listed in `retrieval.supported_filters`.
+            `metadata` is listed in `retrieval.supported_filters`; it is not
+            today, so a request using it is refused with `400 invalid_request`.
           additionalProperties:
             type: string
           examples:
-            - { "collection": "kh_index_2" }
+            - collection: "kh_index_2"
       additionalProperties: false
 
     SearchInclude:
@@ -1514,8 +3091,10 @@ components:
         vectors:
           type: boolean
           description: |
-            Include the stored embedding. Off by default; turning it on is for
-            callers building their own index or debugging dimension mismatches.
+            Include the stored embedding. Off by default, and currently refused
+            with `400 invalid_request` when true: the service does not return
+            vectors, so a caller that needs them must embed its own query (path
+            B).
           default: false
           examples: [false]
       additionalProperties: false
@@ -1538,7 +3117,8 @@ components:
           examples: [7]
         query:
           type: string
-          description: The query as received (echoed for logging and correlation).
+          description: >-
+            The query as received (echoed for logging and correlation).
           examples: ["退货的运费由谁承担？"]
         mode:
           type: string
@@ -1607,7 +3187,8 @@ components:
           examples: ["04-售后维修示例.md"]
         page_label:
           type: string
-          description: Page or section label; empty when the source has no pagination.
+          description: >-
+            Page or section label; empty when the source has no pagination.
           examples: ["", "3"]
         text:
           type: string
@@ -1621,10 +3202,11 @@ components:
             if `include.metadata` was false. Treat unknown keys as advisory.
           additionalProperties: true
           examples:
-            - { "collection": "kh_index_2" }
+            - collection: "kh_index_2"
         vector:
           type: [array, "null"]
-          description: "Stored embedding; null unless `include.vectors` was true."
+          description: >-
+            Stored embedding; null unless `include.vectors` was true.
           items:
             type: number
           examples: [null]
@@ -1678,7 +3260,8 @@ components:
 
     AnswerOptions:
       type: object
-      description: How the answer should be shaped. Omitted fields use deployment defaults.
+      description: >-
+        How the answer should be shaped. Omitted fields use deployment defaults.
       properties:
         language:
           type: string
@@ -1739,13 +3322,15 @@ components:
           examples: [true]
         model:
           type: [string, "null"]
-          description: Answer model identifier, for auditing and cost attribution.
+          description: >-
+            Answer model identifier, for auditing and cost attribution.
           examples: ["qwen3.8-27b", null]
         degraded:
           type: boolean
           description: |
-            True when a non-essential component was skipped (reranker down, graph
-            leg unavailable). The answer is usable; confidence may be lower.
+            True when a non-essential component was skipped (reranker down,
+            graph leg unavailable). The answer is usable; confidence may be
+            lower.
           examples: [false]
         took_ms:
           type: integer
@@ -1769,7 +3354,8 @@ components:
           examples: [1]
         chunk_id:
           type: string
-          description: "Chunk the citation points at; same id space as `RetrievedChunk`."
+          description: >-
+            Chunk the citation points at; same id space as `RetrievedChunk`.
           examples: ["vec_3"]
         file_id:
           type: string
@@ -1795,10 +3381,12 @@ components:
           examples: ["保外维修先检测后报价，检测费 50 元。", null]
         text:
           type: [string, "null"]
-          description: "Full chunk text; null unless `include_context` was true."
+          description: >-
+            Full chunk text; null unless `include_context` was true.
           examples: [null]
       additionalProperties: false
 
+    # --- ontology ----------------------------------------------------------
     OntologyVersionSummary:
       type: object
       description: A version in the ontology history.
@@ -1812,11 +3400,12 @@ components:
       properties:
         version_id:
           type: string
-          description: Version identifier, usable in the version-specific endpoint.
+          description: >-
+            Version identifier, usable in the version-specific endpoint.
           examples: ["ov_7f2a11"]
         version_label:
           type: [string, "null"]
-          description: Operator-facing label, often a date; null when unset.
+          description: "Operator-facing label, often a date; null when unset."
           examples: ["2026-11-30", null]
         created_at:
           type: string
@@ -1841,8 +3430,9 @@ components:
           type: string
           description: |
             How the version came to exist: `generated` (from the business
-            scenario), `edited` (operator hand-edited), `imported` (pasted or
-            uploaded).
+            scenario), `edited` (operator hand-edited in the console),
+            `imported` (supplied whole through `PUT /kbs/{kb_id}/ontology` or
+            pasted/uploaded by an operator).
           enum: ["generated", "edited", "imported"]
           examples: ["generated"]
       additionalProperties: false
@@ -1863,16 +3453,77 @@ components:
             $ref: "#/components/schemas/OntologyVersionSummary"
         next_cursor:
           type: [string, "null"]
-          description: "Pass as `cursor` for the next page; null on the last page."
+          description: >-
+            Pass as `cursor` for the next page; null on the last page.
           examples: [null]
+
+    OntologyClassDefinition:
+      type: object
+      description: |
+        One class of an ontology document. Unknown keys are preserved (the
+        document is passed through to the extraction pipeline), so a caller may
+        add fields Grove does not define.
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: |
+            Class identifier. This is what extraction emits and what
+            `domain`/`range` reference — prefer ASCII PascalCase, since IRIs
+            are generated from it.
+          examples: ["ReturnRequest"]
+        label:
+          type: string
+          description: Human-readable label, usually Chinese.
+          examples: ["退货申请"]
+        comment:
+          type: string
+          description: One-line explanation of what the class means.
+          examples: ["客户提交的退货请求"]
+      additionalProperties: true
+
+    OntologyPropertyDefinition:
+      type: object
+      description: |
+        One object or data property of an ontology document. Unknown keys are
+        preserved, like class definitions.
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: Property identifier; prefer camelCase ASCII.
+          examples: ["hasReturnWindow"]
+        label:
+          type: string
+          description: Human-readable label, usually Chinese.
+          examples: ["退货期限"]
+        domain:
+          type: array
+          description: Classes this property starts from.
+          items:
+            type: string
+          examples:
+            - ["ReturnRequest"]
+        range:
+          type: array
+          description: "Classes (or `xsd:*` literals) this property points to."
+          items:
+            type: string
+          examples:
+            - ["TimeWindow"]
+        comment:
+          type: string
+          description: One-line explanation of the relationship.
+          examples: ["退货申请受时限约束"]
+      additionalProperties: true
 
     OntologyDocument:
       type: object
       description: |
         Grove's stored ontology form (the `json` format). This is the document
-        the extraction pipeline consumes and the operator edits in the UI. Use
-        it to reproduce extraction behaviour; use an RDF format for anything
-        else.
+        the extraction pipeline consumes, the operator edits in the console,
+        and `PUT /kbs/{kb_id}/ontology` accepts. Use it to reproduce extraction
+        behaviour; use an RDF format for anything else.
       required: [name, base_uri, classes, properties]
       properties:
         name:
@@ -1882,71 +3533,27 @@ components:
         base_uri:
           type: [string, "null"]
           description: |
-            Base URI for generated IRIs. When null, Semantica falls back to its
-            own default namespace — a caller that needs stable IRIs must set
-            this.
+            Base URI for generated IRIs. When null, Grove falls back to its
+            configured default namespace — a caller that needs stable IRIs must
+            set this.
           examples: ["https://grove.example.org/ontology/aftersales/", null]
         version:
           type: [string, "null"]
-          description: Version string recorded inside the ontology, when present.
-          examples: ["2026-11-30", null]
+          description: |
+            Version string recorded inside the ontology. A write through `PUT
+            /kbs/{kb_id}/ontology` uses this value as the version's
+            `version_label`.
+          examples: ["2026-12-19", null]
         classes:
           type: array
           description: Class definitions.
           items:
-            type: object
-            required: [name]
-            properties:
-              name:
-                type: string
-                description: |
-                  Class identifier. This is what extraction emits and what
-                  `domain`/`range` reference — prefer ASCII PascalCase, since
-                  IRIs are generated from it.
-                examples: ["ReturnRequest"]
-              label:
-                type: string
-                description: Human-readable label, usually Chinese.
-                examples: ["退货申请"]
-              comment:
-                type: string
-                description: One-line explanation of what the class means.
-                examples: ["客户提交的退货请求"]
-            additionalProperties: true
+            $ref: "#/components/schemas/OntologyClassDefinition"
         properties:
           type: array
           description: Object and data property definitions.
           items:
-            type: object
-            required: [name]
-            properties:
-              name:
-                type: string
-                description: Property identifier; prefer camelCase ASCII.
-                examples: ["hasReturnWindow"]
-              label:
-                type: string
-                description: Human-readable label, usually Chinese.
-                examples: ["退货期限"]
-              domain:
-                type: array
-                description: Classes this property starts from.
-                items:
-                  type: string
-                examples:
-                  - ["ReturnRequest"]
-              range:
-                type: array
-                description: "Classes (or `xsd:*` literals) this property points to."
-                items:
-                  type: string
-                examples:
-                  - ["TimeWindow"]
-              comment:
-                type: string
-                description: One-line explanation of the relationship.
-                examples: ["退货申请受时限约束"]
-            additionalProperties: true
+            $ref: "#/components/schemas/OntologyPropertyDefinition"
         competency_questions:
           type: array
           description: |
@@ -1958,97 +3565,274 @@ components:
             - ["退货的运费由谁承担？", "退货期限是多少天？"]
       additionalProperties: true
 
-    HealthStatus:
-      type: object
-      description: |
-        Process liveness plus per-dependency reachability. Deliberately coarse:
-        it answers "can this deployment serve requests at all", not "is this
-        knowledge base usable".
-      required: [status, version, checks]
-      properties:
-        status:
-          type: string
-          description: |
-            `ok` when every enabled dependency is reachable; `degraded` when a
-            non-essential one is not; `error` when a required one is not.
-          enum: ["ok", "degraded", "error"]
-          examples: ["ok"]
-        version:
-          type: string
-          description: Grove build version.
-          examples: ["1.4.0"]
-        checks:
-          type: object
-          description: |
-            Per-component result. Values are `ok`, `degraded`, `error` or
-            `disabled`.
-          additionalProperties:
-            type: string
-            enum: ["ok", "degraded", "error", "disabled"]
-          examples:
-            - {
-                "qdrant": "ok",
-                "falkordb": "ok",
-                "embedding": "ok",
-                "reranker": "degraded",
-              }
-    ErrorEnvelope:
-      type: object
-      description: |
-        The single error shape for every non-2xx response. `code` is stable and
-        machine-readable; `message` is for humans and may change. Branch on
-        `code`, never on `message`.
-      required: [error]
-      properties:
-        error:
-          type: object
-          description: |
-            The error payload. Every field is always present on a non-2xx
-            response; clients should read `code` and `request_id` and treat
-            `message` as display text for a human.
-          required: [code, message, request_id]
-          properties:
-            code:
-              type: string
-              description: |
-                Stable error code. See the enum for the full set; new codes may
-                be added, so treat an unknown code as `internal`.
-              enum:
-                - invalid_request
-                - unauthorized
-                - not_found
-                - kb_rebuilding
-                - kb_not_ready
-                - kb_version_stale
-                - rate_limited
-                - upstream_unavailable
-                - internal
-              examples: ["kb_rebuilding"]
-            message:
-              type: string
-              description: Human-readable explanation. Not stable; do not parse.
-              examples:
-                ["知识库正在按新的 embedding 模型重建，预计 8 分钟后可用。"]
-            request_id:
-              type: string
-              description: |
-                Correlation id for this request. Include it when reporting a
-                problem; Grove logs it on the server side.
-              examples: ["req_01J8Z3K5M2"]
-            retry_after_seconds:
-              type: [integer, "null"]
-              description: |
-                Seconds to wait before retrying, for transient codes
-                (`kb_rebuilding`, `kb_not_ready`, `rate_limited`). Null when
-                retrying will not help.
-              examples: [60, null]
-            details:
-              type: [object, "null"]
-              description: |
-                Optional machine-readable detail, e.g. which field was invalid.
-                Shape varies by code; absent when there is nothing to add.
-              additionalProperties: true
-              examples:
-                - { "field": "top_k", "max": 50 }
-          additionalProperties: false
-      additionalProperties: false
+  examples:
+    WhoAmIReader:
+      summary: A managed reader token scoped to two knowledge bases
+      value:
+        token_id: "tok_7f2a11"
+        name: "客服应用"
+        role: "reader"
+        kb_ids: ["2", "5"]
+        bootstrap: false
+
+    WhoAmIBootstrap:
+      summary: The deployment's bootstrap GROVE_API_KEY (unscoped admin)
+      value:
+        token_id: "bootstrap"
+        name: "GROVE_API_KEY"
+        role: "admin"
+        kb_ids: null
+        bootstrap: true
+
+    TokenIssued:
+      summary: A newly issued reader token; the plaintext appears only here
+      value:
+        token_id: "tok_7f2a11"
+        name: "客服应用"
+        role: "reader"
+        kb_ids: ["2", "5"]
+        created_at: "2026-12-10T09:30:00+08:00"
+        token: "grove_sk_example_a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+    KbDescriptorReady:
+      summary: A ready knowledge base with direct access granted
+      value:
+        schema_version: "2"
+        kb_id: "2"
+        name: "售后政策知识库"
+        description: "退货、保修、物流口径；供客服助手检索。"
+        created_at: "2026-11-20T08:12:44+08:00"
+        updated_at: "2026-12-04T10:31:02+08:00"
+        version: 7
+        etag: 'W/"kb-2-v7-9f3a1c"'
+        state: "ready"
+        state_reason: null
+        index_type: "semantica"
+        doc_count: 4
+        embedding:
+          provider: "api"
+          model: "qwen3-embedding-4b"
+          revision: null
+        vectors:
+          backend: "qdrant"
+          endpoint: "https://qdrant.example:6333"
+          collection: "kh_index_2"
+          dimension: 2560
+          distance: "cosine"
+          point_count: 4183
+        graph:
+          enabled: true
+          backend: "falkordb"
+          endpoint:
+            host: "graph.example"
+            port: 6379
+            tls: false
+            username: null
+          graph_name: "kh_index_2"
+          node_label: "GroveChunk"
+          schema_version: "grove-chunk-1"
+          node_count: 4183
+        ontology:
+          enabled: true
+          current_version_id: "ov_7f2a11"
+          version_label: "2026-11-30"
+          definition_url: "/kbs/2/ontology/versions/ov_7f2a11"
+          formats: ["json", "turtle", "rdfxml", "json-ld"]
+          class_count: 12
+          property_count: 18
+          updated_at: "2026-11-30T16:20:00+08:00"
+        retrieval:
+          modes: ["vector", "vector_rerank"]
+          default_mode: "vector_rerank"
+          default_top_k: 5
+          max_top_k: 50
+          max_query_length: 2000
+          rerank:
+            enabled: true
+            backend: "onnx"
+            model: "bge-reranker-base"
+          supported_filters: ["file_ids"]
+        access:
+          direct_access_allowed: true
+          credential: "api_key"
+          granted_legs: ["vector", "graph", "ontology"]
+          notes: "Qdrant 与 Grove 处于同一信任域；graph 只读连接需用只读账号。"
+
+    KbDescriptorCollection:
+      summary: >-
+        A plain collection knowledge base where direct access is not granted
+      value:
+        schema_version: "2"
+        kb_id: "5"
+        name: "产品参数知识库"
+        description: null
+        created_at: "2026-11-28T14:02:10+08:00"
+        updated_at: "2026-12-05T09:00:00+08:00"
+        version: 3
+        etag: 'W/"kb-5-v3-22b8d0"'
+        state: "ready"
+        state_reason: null
+        index_type: "collection"
+        doc_count: 12
+        embedding:
+          provider: "local"
+          model: "BAAI/bge-small-zh-v1.5"
+          revision: null
+        vectors:
+          backend: "faiss"
+          endpoint: null
+          collection: "index_5"
+          dimension: 512
+          distance: "cosine"
+          point_count: 902
+        graph:
+          enabled: false
+          backend: null
+          endpoint: null
+          graph_name: null
+          node_label: null
+          schema_version: null
+          node_count: 0
+        ontology:
+          enabled: false
+          current_version_id: null
+          version_label: null
+          definition_url: null
+          formats: []
+          class_count: 0
+          property_count: 0
+          updated_at: null
+        retrieval:
+          modes: ["vector", "vector_rerank"]
+          default_mode: "vector"
+          default_top_k: 5
+          max_top_k: 50
+          max_query_length: 2000
+          rerank:
+            enabled: false
+            backend: null
+            model: null
+          supported_filters: ["file_ids"]
+        access:
+          direct_access_allowed: false
+          credential: null
+          granted_legs: []
+          notes: "向量保存在 Grove 进程内的本地存储，没有可直连端点。"
+
+    KbDescriptorProvisioning:
+      summary: A knowledge base whose setup is still running
+      value:
+        schema_version: "2"
+        kb_id: "9"
+        name: "新品资料库"
+        description: null
+        created_at: "2026-12-19T10:00:00+08:00"
+        updated_at: "2026-12-19T10:00:00+08:00"
+        version: 1
+        etag: 'W/"kb-9-v1-5d1c0a"'
+        state: "provisioning"
+        state_reason: "allocating vector collection and graph"
+        index_type: "semantica"
+        doc_count: 0
+        embedding:
+          provider: "api"
+          model: "qwen3-embedding-4b"
+          revision: null
+        vectors: null
+        graph:
+          enabled: false
+          backend: null
+          endpoint: null
+          graph_name: null
+          node_label: null
+          schema_version: null
+          node_count: 0
+        ontology:
+          enabled: false
+          current_version_id: null
+          version_label: null
+          definition_url: null
+          formats: []
+          class_count: 0
+          property_count: 0
+          updated_at: null
+        retrieval:
+          modes: ["vector", "vector_rerank"]
+          default_mode: "vector_rerank"
+          default_top_k: 5
+          max_top_k: 50
+          max_query_length: 2000
+          rerank:
+            enabled: true
+            backend: "onnx"
+            model: "bge-reranker-base"
+          supported_filters: ["file_ids"]
+        access:
+          direct_access_allowed: false
+          credential: null
+          granted_legs: []
+          notes: null
+
+    KbDescriptorRenamed:
+      summary: The same knowledge base after a rename, one version later
+      value:
+        schema_version: "2"
+        kb_id: "2"
+        name: "售后政策知识库（新版）"
+        description: "退货、保修、物流口径；供客服助手检索。"
+        created_at: "2026-11-20T08:12:44+08:00"
+        updated_at: "2026-12-19T11:05:00+08:00"
+        version: 8
+        etag: 'W/"kb-2-v8-4c7e21"'
+        state: "ready"
+        state_reason: null
+        index_type: "semantica"
+        doc_count: 4
+        embedding:
+          provider: "api"
+          model: "qwen3-embedding-4b"
+          revision: null
+        vectors:
+          backend: "qdrant"
+          endpoint: "https://qdrant.example:6333"
+          collection: "kh_index_2"
+          dimension: 2560
+          distance: "cosine"
+          point_count: 4183
+        graph:
+          enabled: true
+          backend: "falkordb"
+          endpoint:
+            host: "graph.example"
+            port: 6379
+            tls: false
+            username: null
+          graph_name: "kh_index_2"
+          node_label: "GroveChunk"
+          schema_version: "grove-chunk-1"
+          node_count: 4183
+        ontology:
+          enabled: true
+          current_version_id: "ov_7f2a11"
+          version_label: "2026-11-30"
+          definition_url: "/kbs/2/ontology/versions/ov_7f2a11"
+          formats: ["json", "turtle", "rdfxml", "json-ld"]
+          class_count: 12
+          property_count: 18
+          updated_at: "2026-11-30T16:20:00+08:00"
+        retrieval:
+          modes: ["vector", "vector_rerank"]
+          default_mode: "vector_rerank"
+          default_top_k: 5
+          max_top_k: 50
+          max_query_length: 2000
+          rerank:
+            enabled: true
+            backend: "onnx"
+            model: "bge-reranker-base"
+          supported_filters: ["file_ids"]
+        access:
+          direct_access_allowed: true
+          credential: "api_key"
+          granted_legs: ["vector", "graph", "ontology"]
+          notes: "Qdrant 与 Grove 处于同一信任域；graph 只读连接需用只读账号。"

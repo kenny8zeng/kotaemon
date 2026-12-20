@@ -1,23 +1,32 @@
-"""Compare the API's field tables with ``grove-openapi.yaml``.
-
-The API validates its responses against ``ktem/api/schema.py``, which is a
-transcription of the specification's ``components.schemas``. A transcription can
-drift, so this script diffs the two and exits non-zero on any difference a client
-could observe:
-
-    - a schema in the spec missing from the code, or vice versa;
-    - a required field in one and not the other;
-    - a property in one and not the other;
-    - a different type, nullability, enum or numeric bound;
-    - ``additionalProperties`` disagreeing.
+"""Check ``grove-openapi.yaml`` against the API's field tables.
 
 The repository's ``grove-openapi.yaml`` is the single source of truth for the
-contract and is used by default; ``--spec`` overrides it with another copy.
-When the file is missing the script still runs its internal checks and reports
-that the comparison was skipped, rather than claiming a pass.
+contract. The service transcribes its ``components.schemas`` into
+``ktem/api/schema.py`` and validates responses against that transcription, so a
+transcription can drift. This script runs two checks:
+
+1. **Spec structure** — the YAML parses, is OpenAPI 3.1, every internal ``$ref``
+   resolves, every operation has a unique ``operationId``, a declared tag, a
+   summary, a description and document-level responses, every path template
+   parameter is declared, every component schema and property is documented,
+   and every example validates against the schema it is attached to.
+2. **Schema parity** — a diff of the spec's ``components.schemas`` against
+   ``ktem/api/schema.py`` (missing/extra schemas, required fields, properties,
+   types, nullability, enums, bounds, ``additionalProperties``) and a diff of
+   the spec's operations against the operations the API actually serves.
+
+A spec that is structurally valid while the implementation still lags behind it
+is **not** a pass: the parity diff is reported (with the schemas and operations
+not yet implemented listed separately) and the script exits non-zero. That is
+deliberate — "spec valid, code pending" must be visible, never silently green.
+Pass ``--structure-only`` to gate the YAML alone while an implementation lands.
+
+Optional dependency: the example check uses ``jsonschema`` (Draft 2020-12) when
+it is importable and reports that it was skipped otherwise.
 
 Usage:
     .venv/bin/python scripts/check_grove_api_schema.py
+    .venv/bin/python scripts/check_grove_api_schema.py --structure-only
     .venv/bin/python scripts/check_grove_api_schema.py --spec path/to/grove-openapi.yaml
 """
 
@@ -25,9 +34,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -39,6 +49,27 @@ _TYPE_ALIASES = {
     "str": "string",
     "float": "number",
 }
+
+_HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+
+#: Operations the service in ``libs/ktem/ktem/api/server.py`` serves today. This
+#: is the v1 read-only surface plus the two public contract/docs routes (served
+#: in v1 with ``include_in_schema=False``); the v2 write/auth/files/ontology
+#: surface is declared in the spec and listed as pending implementation until it
+#: lands.
+IMPLEMENTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("get", "/health"),
+        ("get", "/openapi.json"),
+        ("get", "/docs"),
+        ("get", "/kbs"),
+        ("get", "/kbs/{kb_id}"),
+        ("post", "/kbs/{kb_id}/search"),
+        ("post", "/kbs/{kb_id}/chat"),
+        ("get", "/kbs/{kb_id}/ontology/versions"),
+        ("get", "/kbs/{kb_id}/ontology/versions/{version_id}"),
+    }
+)
 
 #: Schemas the spec defines that the API deliberately does not model. Each entry
 #: states why, so "not implemented" is a decision instead of an oversight.
@@ -63,6 +94,278 @@ def load_spec(path: Path) -> dict[str, Any]:
 
     with path.open("r", encoding="utf-8") as handle:
         return yaml.safe_load(handle)
+
+
+# --- spec structure -------------------------------------------------------
+
+
+def _resolve_pointer(spec: dict[str, Any], ref: str) -> Any:
+    """Resolve one internal JSON pointer (``#/a/b/c``) against ``spec``."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    cursor: Any = spec
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cursor, dict) and part in cursor:
+            cursor = cursor[part]
+        elif isinstance(cursor, list) and part.isdigit():
+            index = int(part)
+            if index >= len(cursor):
+                return None
+            cursor = cursor[index]
+        else:
+            return None
+    return cursor
+
+
+def _walk_refs(node: Any, path: str = "") -> Iterator[tuple[str, str]]:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            yield path or "/", ref
+        for key, value in node.items():
+            if key == "$ref":
+                continue
+            yield from _walk_refs(value, f"{path}/{key}")
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            yield from _walk_refs(item, f"{path}/{index}")
+
+
+def _follow(spec: dict[str, Any], node: Any) -> Any:
+    """Follow one ``$ref`` (keeping siblings like ``description`` aside)."""
+    if isinstance(node, dict) and isinstance(node.get("$ref"), str):
+        resolved = _resolve_pointer(spec, node["$ref"])
+        return resolved if resolved is not None else node
+    return node
+
+
+def _check_refs(spec: dict[str, Any]) -> Differences:
+    differences = Differences()
+    for path, ref in _walk_refs(spec):
+        if not ref.startswith("#/"):
+            differences.add(f"{path}: external $ref is not allowed ({ref})")
+            continue
+        if _resolve_pointer(spec, ref) is None:
+            differences.add(f"{path}: unresolved $ref {ref}")
+    return differences
+
+
+def _check_operations(spec: dict[str, Any]) -> Differences:
+    differences = Differences()
+    declared_tags = {
+        tag.get("name") for tag in spec.get("tags") or [] if isinstance(tag, dict)
+    }
+    seen_ids: dict[str, str] = {}
+    paths = spec.get("paths") or {}
+    if not paths:
+        differences.add("the specification declares no paths")
+        return differences
+    for path, operations in paths.items():
+        if not isinstance(operations, dict):
+            continue
+        placeholders = set(re.findall(r"\{([^{}]+)\}", path))
+        for method, operation in operations.items():
+            if method not in _HTTP_METHODS:
+                continue
+            label = f"{method.upper()} {path}"
+            for field in ("operationId", "summary", "description"):
+                if not operation.get(field):
+                    differences.add(f"{label}: missing {field}")
+            operation_id = operation.get("operationId")
+            if operation_id:
+                if operation_id in seen_ids:
+                    differences.add(
+                        f"{label}: operationId {operation_id!r} also used by "
+                        f"{seen_ids[operation_id]}"
+                    )
+                seen_ids[operation_id] = label
+            tags = operation.get("tags") or []
+            if not tags:
+                differences.add(f"{label}: no tags")
+            for tag in tags:
+                if tag not in declared_tags:
+                    differences.add(f"{label}: tag {tag!r} is not declared")
+            declared_path_params = set()
+            for parameter in operation.get("parameters") or []:
+                resolved = _follow(spec, parameter)
+                if not isinstance(resolved, dict):
+                    continue
+                if resolved.get("in") == "path" and resolved.get("name"):
+                    declared_path_params.add(resolved["name"])
+                    if resolved.get("required") is not True:
+                        differences.add(
+                            f"{label}: path parameter {resolved['name']!r} must "
+                            "be required"
+                        )
+            for name in sorted(placeholders - declared_path_params):
+                differences.add(f"{label}: path parameter {name!r} is not declared")
+            responses = operation.get("responses") or {}
+            if not responses:
+                differences.add(f"{label}: no responses")
+            for code, response in responses.items():
+                if not isinstance(response, dict):
+                    differences.add(f"{label}: response {code} is not an object")
+                    continue
+                resolved = _follow(spec, response)
+                if not resolved.get("description"):
+                    differences.add(f"{label}: response {code} has no description")
+    return differences
+
+
+def _check_schema_docs(spec: dict[str, Any]) -> Differences:
+    """Every component schema and every property must be documented."""
+    differences = Differences()
+    schemas = (spec.get("components") or {}).get("schemas") or {}
+    doc_cache: dict[str, bool] = {}
+
+    def has_description(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("description"):
+            return True
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            if ref in doc_cache:
+                return doc_cache[ref]
+            target = _resolve_pointer(spec, ref)
+            documented = bool(isinstance(target, dict) and target.get("description"))
+            doc_cache[ref] = documented
+            return documented
+        return False
+
+    def walk(node: Any, label: str) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("$ref") and len(node) == 1:
+            return
+        for name, prop in (node.get("properties") or {}).items():
+            if isinstance(prop, dict):
+                if not has_description(prop):
+                    differences.add(f"{label}.{name}: property has no description")
+                walk(prop, f"{label}.{name}")
+        items = node.get("items")
+        if isinstance(items, dict):
+            walk(items, f"{label}[]")
+        for combinator in ("oneOf", "anyOf", "allOf"):
+            for index, branch in enumerate(node.get(combinator) or []):
+                walk(branch, f"{label}.{combinator}[{index}]")
+
+    for name, schema in sorted(schemas.items()):
+        if not isinstance(schema, dict):
+            differences.add(f"{name}: schema is not an object")
+            continue
+        if not schema.get("description"):
+            differences.add(f"{name}: schema has no description")
+        walk(schema, name)
+    return differences
+
+
+def _iter_examples(
+    spec: dict[str, Any],
+) -> Iterator[tuple[str, Any, Any]]:
+    """Yield ``(label, schema, value)`` for every example attached to a request."""
+    for path, operations in (spec.get("paths") or {}).items():
+        if not isinstance(operations, dict):
+            continue
+        for method, operation in operations.items():
+            if method not in _HTTP_METHODS:
+                continue
+            label = f"{method.upper()} {path}"
+            request_body = _follow(spec, operation.get("requestBody"))
+            if isinstance(request_body, dict):
+                for media, content in (request_body.get("content") or {}).items():
+                    schema = (content or {}).get("schema")
+                    examples = (content or {}).get("examples") or {}
+                    for name, example in examples.items():
+                        value = _example_value(spec, example)
+                        if value is not _MISSING:
+                            yield f"{label} request {media} {name}", schema, value
+            for code, response in (operation.get("responses") or {}).items():
+                resolved = _follow(spec, response)
+                if not isinstance(resolved, dict):
+                    continue
+                for media, content in (resolved.get("content") or {}).items():
+                    schema = (content or {}).get("schema")
+                    examples = (content or {}).get("examples") or {}
+                    for name, example in examples.items():
+                        value = _example_value(spec, example)
+                        if value is not _MISSING:
+                            yield f"{label} {code} {media} {name}", schema, value
+
+
+_MISSING = object()
+
+
+def _example_value(spec: dict[str, Any], example: Any) -> Any:
+    if isinstance(example, dict) and isinstance(example.get("$ref"), str):
+        example = _resolve_pointer(spec, example["$ref"])
+    if isinstance(example, dict) and "value" in example:
+        return example["value"]
+    return _MISSING
+
+
+def _check_examples(spec: dict[str, Any]) -> tuple[Differences, bool]:
+    """Validate every example against the schema it is attached to.
+
+    Returns ``(differences, ran)``; ``ran`` is false when jsonschema is not
+    installed, so the report can say the check was skipped instead of clean.
+    """
+    differences = Differences()
+    try:
+        from jsonschema import Draft202012Validator
+    except ImportError:  # pragma: no cover - depends on the environment
+        return differences, False
+
+    root = {
+        **spec,
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+    }
+    for label, schema, value in _iter_examples(spec):
+        if not isinstance(schema, dict):
+            differences.add(f"{label}: example has no schema to validate against")
+            continue
+        validator = Draft202012Validator({**root, "allOf": [schema]})
+        problems = sorted(
+            validator.iter_errors(value), key=lambda err: list(err.absolute_path)
+        )
+        for problem in problems:
+            location = "/".join(str(part) for part in problem.absolute_path)
+            where = f" at {location or '<root>'}"
+            differences.add(f"{label}: {problem.message}{where}")
+    return differences, True
+
+
+def check_spec_structure(spec: dict[str, Any]) -> tuple[Differences, list[str]]:
+    """Structural checks that do not depend on the implementation at all."""
+    differences = Differences()
+    notes: list[str] = []
+    if not isinstance(spec, dict):
+        differences.add("the specification is not a mapping")
+        return differences, notes
+    openapi = str(spec.get("openapi") or "")
+    if not openapi.startswith("3.1"):
+        differences.add(f"openapi must be 3.1.x, got {openapi!r}")
+    info = spec.get("info") or {}
+    for field in ("title", "version", "description"):
+        if not info.get(field):
+            differences.add(f"info.{field}: missing")
+    schemas = (spec.get("components") or {}).get("schemas") or {}
+    if not schemas:
+        differences.add("the specification has no components.schemas")
+    differences.items.extend(_check_refs(spec).items)
+    differences.items.extend(_check_operations(spec).items)
+    differences.items.extend(_check_schema_docs(spec).items)
+    example_differences, examples_ran = _check_examples(spec)
+    differences.items.extend(example_differences.items)
+    if examples_ran:
+        notes.append("examples validated against their schemas (Draft 2020-12)")
+    else:
+        notes.append("example validation skipped: jsonschema is not installed")
+    return differences, notes
+
+
+# --- schema parity with schema.py -----------------------------------------
 
 
 def _resolve(schemas: dict[str, Any], node: Any) -> tuple[Any, Optional[str]]:
@@ -245,7 +548,7 @@ def _compare_field(
     if expected.get("schema") and actual.get("schema") != expected["schema"]:
         found.append(
             f"{label}: refers to {actual.get('schema')!r} here vs "
-            f"{expected['schema']!r} in the spec"
+            f"{expected.get('schema')!r} in the spec"
         )
 
     expected_items = expected.get("items") or {}
@@ -266,7 +569,7 @@ def _compare_field(
         ):
             found.append(
                 f"{label}[]: item schema {actual_items.get('schema')!r} here vs "
-                f"{expected_items['schema']!r} in the spec"
+                f"{expected_items.get('schema')!r} in the spec"
             )
         expected_item_enum = expected_items.get("enum")
         actual_item_enum = actual_items.get("enum")
@@ -281,25 +584,42 @@ def _compare_field(
 def check_operations(spec: dict[str, Any]) -> Differences:
     """Every operation in the spec must be one this service actually serves."""
     differences = Differences()
-    served = {
-        ("get", "/health"),
-        ("get", "/kbs"),
-        ("get", "/kbs/{kb_id}"),
-        ("post", "/kbs/{kb_id}/search"),
-        ("post", "/kbs/{kb_id}/chat"),
-        ("get", "/kbs/{kb_id}/ontology/versions"),
-        ("get", "/kbs/{kb_id}/ontology/versions/{version_id}"),
-    }
     declared: set[tuple[str, str]] = set()
     for path, operations in (spec.get("paths") or {}).items():
         for method in operations:
-            if method.lower() in {"get", "post", "put", "patch", "delete"}:
+            if method.lower() in _HTTP_METHODS:
                 declared.add((method.lower(), path))
-    for missing in sorted(served - declared):
+    for missing in sorted(IMPLEMENTED_OPERATIONS - declared):
         differences.add(f"{missing[0].upper()} {missing[1]}: served, not in the spec")
-    for extra in sorted(declared - served):
-        differences.add(f"{extra[0].upper()} {extra[1]}: in the spec, not served")
+    for extra in sorted(declared - IMPLEMENTED_OPERATIONS):
+        differences.add(f"{extra[0].upper()} {extra[1]}: in the spec, not served yet")
     return differences
+
+
+def pending_implementation(spec: dict[str, Any]) -> dict[str, Any]:
+    """What the spec declares that the implementation has not caught up with."""
+    from importlib import import_module
+
+    schema_module = import_module("ktem.api.schema")
+    spec_schemas = set((spec.get("components") or {}).get("schemas") or {})
+    code_schemas = set(schema_module.SCHEMAS)
+    declared: set[tuple[str, str]] = set()
+    for path, operations in (spec.get("paths") or {}).items():
+        for method in operations:
+            if method.lower() in _HTTP_METHODS:
+                declared.add((method.lower(), path))
+    return {
+        "schemas_not_in_schema_py": sorted(spec_schemas - code_schemas),
+        "schemas_not_in_spec": sorted(code_schemas - spec_schemas),
+        "operations_not_served": [
+            f"{method.upper()} {path}"
+            for method, path in sorted(declared - IMPLEMENTED_OPERATIONS)
+        ],
+        "operations_served_not_in_spec": [
+            f"{method.upper()} {path}"
+            for method, path in sorted(IMPLEMENTED_OPERATIONS - declared)
+        ],
+    }
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -309,6 +629,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         type=Path,
         default=None,
         help="path to grove-openapi.yaml (the authority this service implements)",
+    )
+    parser.add_argument(
+        "--structure-only",
+        action="store_true",
+        help=(
+            "validate only the YAML/OpenAPI structure and examples; skip the "
+            "comparison with schema.py and the served-operation list"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -326,7 +654,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         "ok": True,
         "schemas_in_code": len(SCHEMAS),
         "spec_compared": False,
+        "spec_version": None,
+        "structure": {"ok": None, "differences": []},
         "differences": [],
+        "pending_implementation": None,
         "notes": [],
     }
 
@@ -336,32 +667,75 @@ def main(argv: Optional[list[str]] = None) -> int:
         spec_path = candidate if candidate.is_file() else None
 
     if spec_path is None or not spec_path.is_file():
+        report["ok"] = False
         report["notes"].append(
-            "grove-openapi.yaml not found; only the internal consistency of "
-            "schema.py was checked. Pass --spec to compare against the contract."
+            "grove-openapi.yaml not found; nothing to check. Pass --spec to "
+            "point at the contract."
         )
-        print("SKIPPED: specification not found (pass --spec)", file=sys.stderr)
+        print("FAILED: specification not found (pass --spec)", file=sys.stderr)
     else:
         spec = load_spec(spec_path)
-        structural = compare(spec)
-        operations = check_operations(spec)
+        structure_differences, structure_notes = check_spec_structure(spec)
         report["spec_compared"] = True
+        report["spec_version"] = (spec.get("info") or {}).get("version")
         report["schemas_in_spec"] = len(
             (spec.get("components") or {}).get("schemas") or {}
         )
-        report["operations_in_spec"] = len(spec.get("paths") or {})
-        differences = structural.items + operations.items
-        report["differences"] = differences
-        report["ok"] = not differences
-        for difference in differences:
-            print(f"DIFF {difference}", file=sys.stderr)
+        report["operations_in_spec"] = sum(
+            1
+            for operations in (spec.get("paths") or {}).values()
+            for method in operations
+            if method in _HTTP_METHODS
+        )
+        report["structure"] = {
+            "ok": not structure_differences,
+            "differences": structure_differences.items,
+        }
+        report["notes"].extend(structure_notes)
+        for difference in structure_differences.items:
+            print(f"STRUCTURE {difference}", file=sys.stderr)
+        structure_label = "PASS" if not structure_differences else "FAIL"
         print(
-            f"compared {report['schemas_in_spec']} spec schemas and "
-            f"{report['operations_in_spec']} paths against "
-            f"{report['schemas_in_code']} code schemas: "
-            f"{'PASS' if report['ok'] else 'FAIL'}",
+            f"spec structure ({report['spec_version']}): {structure_label} — "
+            f"{report['schemas_in_spec']} schemas, "
+            f"{report['operations_in_spec']} operations",
             file=sys.stderr,
         )
+
+        if args.structure_only:
+            report["ok"] = not structure_differences
+            report["notes"].append(
+                "--structure-only: schema.py parity was not compared"
+            )
+        else:
+            parity = compare(spec)
+            operations = check_operations(spec)
+            pending = pending_implementation(spec)
+            differences = parity.items + operations.items
+            report["differences"] = differences
+            report["pending_implementation"] = pending
+            report["ok"] = (not structure_differences) and (not differences)
+            for difference in differences:
+                print(f"DIFF {difference}", file=sys.stderr)
+            pending_total = len(pending["operations_not_served"]) + len(
+                pending["schemas_not_in_schema_py"]
+            )
+            if differences:
+                print(
+                    f"schema parity: PENDING/FAIL — {len(differences)} differences "
+                    f"({pending_total} schemas/operations not implemented yet: "
+                    f"{len(pending['schemas_not_in_schema_py'])} schemas, "
+                    f"{len(pending['operations_not_served'])} operations); "
+                    "this is NOT a pass until the implementation catches up",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"schema parity: PASS — {report['schemas_in_spec']} spec schemas "
+                    f"and {report['operations_in_spec']} operations match "
+                    f"{report['schemas_in_code']} code schemas",
+                    file=sys.stderr,
+                )
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
