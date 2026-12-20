@@ -40,6 +40,7 @@ from .descriptor import (
     MAX_TOP_K,
     Descriptor,
     build_descriptor,
+    ontology_write_gate,
     retrieval_gate,
     summarize,
 )
@@ -55,9 +56,12 @@ from .index_store import (
     SEMANTICA_INDEX_TYPE,
     FileRecord,
     IndexRow,
+    OntologyVersionRecord,
+    append_ontology_version,
     create_file_record,
     create_index_row,
     create_token_record,
+    current_ontology_version,
     delete_file_record,
     delete_token_record,
     find_token_by_hash,
@@ -70,10 +74,11 @@ from .index_store import (
     load_index_row,
     mark_kb_deleting,
     purge_file_source_rows,
+    resolved_ontology_versions,
     stored_ontology,
     update_index_metadata,
 )
-from .schema import validate_payload
+from .schema import FieldProblem, validate_payload
 from .worker import KbWorker, remove_upload_dir, upload_path
 
 __all__ = [
@@ -783,6 +788,53 @@ class KnowledgeBaseService:
 
     # --- ontology ---------------------------------------------------------
 
+    def put_ontology(
+        self,
+        kb_id: str,
+        document: dict[str, Any],
+        if_match: str | None = None,
+        identity: Identity | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """``PUT /kbs/{kb_id}/ontology``: append an imported version.
+
+        The definition changes; already-indexed chunks are untouched (re-
+        extraction is an operator-driven rebuild). ``If-Match`` compares
+        against ``GET /kbs/{kb_id}``'s ``ETag`` and a mismatch answers ``409
+        kb_version_stale`` before anything is written. Returns the new
+        version summary and the descriptor ETag after the write.
+        """
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="admin")
+        _validate_ontology_document(document)
+        descriptor = self.descriptor(kb_id, ident)
+        ontology_write_gate(descriptor, self.settings)
+        if_match_value = if_match.strip() if isinstance(if_match, str) else None
+        if if_match_value and not _if_match_matches(if_match_value, descriptor.etag):
+            raise GroveError(
+                "kb_version_stale",
+                f"If-Match {if_match_value!r} does not match the current ETag "
+                f"{descriptor.etag!r}; re-read the descriptor",
+                details={"expected": if_match_value, "actual": descriptor.etag},
+            )
+        version_label = document.get("version")
+        if not isinstance(version_label, str):
+            version_label = None
+        record = append_ontology_version(
+            kb_id,
+            document,
+            version_label=version_label,
+            created_at=_now_iso(),
+            source="imported",
+            expected_version=descriptor.version if if_match_value else None,
+        )
+        new_descriptor = self.descriptor(kb_id, ident)
+        summary = _ontology_version_summary(
+            record,
+            is_current=True,
+            fallback_created_at=new_descriptor.body["updated_at"],
+        )
+        return summary, new_descriptor.etag
+
     def ontology_versions(
         self,
         kb_id: str,
@@ -790,35 +842,40 @@ class KnowledgeBaseService:
         cursor: str | None,
         identity: Identity | None = None,
     ) -> dict:
-        """The stored ontology as a one-item version list.
+        """``GET /kbs/{kb_id}/ontology/versions``: history, newest first.
 
-        There is no version history table: a version id is a digest of the
-        document's content, so the only version that exists is the current one.
-        Reporting one item is the honest answer; inventing archived versions
-        would be a lie about reproducibility.
+        Reads ``grove_ontology_versions``. A kb that predates version history
+        has only ``obie_ontology``; that document is reported as its single
+        version (content-addressed id, ``source: generated``), never a 500.
+        A kb with no ontology at all answers an empty page.
         """
-        descriptor = self.descriptor(kb_id, identity)
-        document = stored_ontology(descriptor.index.config)
-        if document is None:
-            raise GroveError("not_found", f"knowledge base {kb_id!r} has no ontology")
-        normalized = ontology_serializer.normalize_ontology(document)
-        version_id = ontology_serializer.ontology_digest(document)
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="reader")
+        descriptor = self.descriptor(kb_id, ident)
+        if descriptor.state == "deleting":
+            raise GroveError("not_found", "knowledge base not found")
+        fallback_created_at = descriptor.body["updated_at"]
+        records = resolved_ontology_versions(
+            descriptor.index.config, fallback_created_at
+        )
+        current = current_ontology_version(descriptor.index.config, fallback_created_at)
+        current_id = current.version_id if current is not None else None
+        items = [
+            _ontology_version_summary(
+                record,
+                is_current=record.version_id == current_id,
+                fallback_created_at=fallback_created_at,
+            )
+            for record in reversed(records)
+        ]
         offset = _decode_cursor(cursor)
-        item = {
-            "version_id": version_id,
-            "version_label": normalized.version,
-            "created_at": descriptor.body["ontology"]["updated_at"]
-            or descriptor.body["updated_at"],
-            "is_current": True,
-            "class_count": normalized.class_count,
-            "property_count": normalized.property_count,
-            "source": "generated",
-        }
-        window = [] if offset > 0 else [item]
+        window = items[offset : offset + limit]
+        next_offset = offset + len(window)
+        next_cursor = _encode_cursor(next_offset) if next_offset < len(items) else None
         return {
             "kb_id": kb_id,
-            "items": window[:limit],
-            "next_cursor": None,
+            "items": window,
+            "next_cursor": next_cursor,
         }
 
     def ontology_version(
@@ -830,21 +887,36 @@ class KnowledgeBaseService:
     ) -> tuple:
         """One ontology version in ``format_name``; returns ``(media_type, body)``.
 
-        ``version_id`` is content-addressed, so an unknown id means the
-        definition changed since the caller cached it -- a 404, not a fallback to
-        the current version.
+        ``version_id`` may be ``current`` or any id from the history (including
+        the legacy content-addressed id). An unknown id is a 404, not a
+        fallback to the current version.
         """
-        descriptor = self.descriptor(kb_id, identity)
-        document = stored_ontology(descriptor.index.config)
-        if document is None:
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="reader")
+        descriptor = self.descriptor(kb_id, ident)
+        if descriptor.state == "deleting":
+            raise GroveError("not_found", "knowledge base not found")
+        fallback_created_at = descriptor.body["updated_at"]
+        records = resolved_ontology_versions(
+            descriptor.index.config, fallback_created_at
+        )
+        if not records:
             raise GroveError("not_found", f"knowledge base {kb_id!r} has no ontology")
-        current = ontology_serializer.ontology_digest(document)
-        if version_id not in (current, "current"):
+        current = current_ontology_version(descriptor.index.config, fallback_created_at)
+        if version_id == "current":
+            record = current
+        else:
+            record = next(
+                (item for item in records if item.version_id == version_id), None
+            )
+        if record is None:
+            current_id = current.version_id if current is not None else None
             raise GroveError(
                 "not_found",
                 f"ontology version {version_id!r} does not exist; "
-                f"the current version is {current!r}",
+                f"the current version is {current_id!r}",
             )
+        document = record.document
         if format_name == "json":
             return (
                 "application/json",
@@ -866,20 +938,40 @@ class KnowledgeBaseService:
         media_type, rendered = ontology_serializer.serialize(normalized, format_name)
         return media_type, rendered.encode("utf-8")
 
-    def ontology_etag(self, kb_id: str, identity: Identity | None = None) -> str:
-        """ETag for one ontology document.
+    def ontology_etag(
+        self,
+        kb_id: str,
+        identity: Identity | None = None,
+        version_id: str | None = None,
+    ) -> str:
+        """ETag for one ontology version (the current one when unspecified).
 
-        Goes through ``descriptor()`` rather than reading the row directly: the
-        descriptor is the single place that resolves a knowledge base and
-        assembles its view. A second read path here was a second thing to keep
-        in sync, and it bypassed the injected service in tests -- returning 404
-        for a knowledge base the test had just listed.
+        Derived from the version id: each version is immutable, so its id is
+        the natural strong identity of that representation, and an old
+        version's ETag does not change when a new version is appended.
         """
-        descriptor = self.descriptor(kb_id, identity)
-        document = stored_ontology(descriptor.index.config)
-        if document is None:
+        ident = self._identity(identity)
+        authorize(ident, kb_id=kb_id, minimum_role="reader")
+        descriptor = self.descriptor(kb_id, ident)
+        if descriptor.state == "deleting":
+            raise GroveError("not_found", "knowledge base not found")
+        fallback_created_at = descriptor.body["updated_at"]
+        records = resolved_ontology_versions(
+            descriptor.index.config, fallback_created_at
+        )
+        if not records:
             raise GroveError("not_found", f"knowledge base {kb_id!r} has no ontology")
-        return f'W/"{ontology_serializer.ontology_digest(document)}"'
+        if version_id in (None, "current"):
+            record = current_ontology_version(
+                descriptor.index.config, fallback_created_at
+            )
+        else:
+            record = next(
+                (item for item in records if item.version_id == version_id), None
+            )
+        if record is None:
+            raise GroveError("not_found", "ontology version not found")
+        return f'W/"{record.version_id}"'
 
     # --- GET /health ------------------------------------------------------
 
@@ -1383,6 +1475,74 @@ def _validated_kb_description(raw: Any) -> str | None:
             details={"field": "description"},
         )
     return raw
+
+
+def _validate_ontology_document(document: dict[str, Any]) -> None:
+    """Validate a PUT ontology body against ``OntologyDocument``.
+
+    The HTTP layer already validates request bodies; this keeps direct service
+    calls on the same contract and reports the offending field the same way.
+    """
+    problems = validate_payload("OntologyDocument", document)
+    if not problems:
+        return
+    prefix = "OntologyDocument."
+    relative = [
+        FieldProblem(
+            problem.path[len(prefix) :]
+            if problem.path.startswith(prefix)
+            else problem.path,
+            problem.message,
+        )
+        for problem in problems
+    ]
+    raise GroveError(
+        "invalid_request",
+        f"invalid ontology document: {relative[0]}",
+        details={
+            "problems": [str(problem) for problem in relative],
+            "field": relative[0].path,
+        },
+    )
+
+
+def _ontology_version_summary(
+    record: OntologyVersionRecord,
+    *,
+    is_current: bool,
+    fallback_created_at: str = "",
+) -> dict[str, Any]:
+    """The ``OntologyVersionSummary`` projection of one stored version."""
+    normalized = ontology_serializer.normalize_ontology(record.document)
+    return {
+        "version_id": record.version_id,
+        "version_label": record.version_label,
+        "created_at": record.created_at or fallback_created_at,
+        "is_current": is_current,
+        "class_count": normalized.class_count,
+        "property_count": normalized.property_count,
+        "source": record.source,
+    }
+
+
+def _if_match_matches(if_match: str, etag: str) -> bool:
+    """Whether an ``If-Match`` header accepts ``etag``.
+
+    Handles a list of validators, ``*`` and an optional weak prefix; the value
+    after ``W/`` identifies the representation, matching ``If-None-Match``.
+    """
+    for candidate in (item.strip() for item in if_match.split(",")):
+        if not candidate:
+            continue
+        if candidate == "*":
+            return True
+        if candidate == etag or _unweak_etag(candidate) == _unweak_etag(etag):
+            return True
+    return False
+
+
+def _unweak_etag(validator: str) -> str:
+    return validator[2:] if validator.startswith("W/") else validator
 
 
 def _now_iso() -> str:

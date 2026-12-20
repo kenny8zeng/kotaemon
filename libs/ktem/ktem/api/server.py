@@ -342,6 +342,29 @@ def create_app(
         payload = service.chat(kb_id, body, identity=identity)
         return respond("ChatResponse", payload, f"POST /kbs/{kb_id}/chat")
 
+    @app.put("/kbs/{kb_id}/ontology")
+    async def put_ontology(
+        kb_id: str,
+        request: Request,
+        if_match: str | None = Header(default=None),
+    ) -> JSONResponse:
+        identity = _identity(request)
+        authorize(identity, kb_id=kb_id, minimum_role="admin")
+        body = await _json_body(request)
+        _require_schema("OntologyDocument", body, "put ontology request")
+        payload, etag = service.put_ontology(
+            kb_id, body, if_match=if_match, identity=identity
+        )
+        response = respond(
+            "OntologyVersionSummary", payload, f"PUT /kbs/{kb_id}/ontology"
+        )
+        response.status_code = 201
+        response.headers[
+            "Location"
+        ] = f"/kbs/{kb_id}/ontology/versions/{payload['version_id']}"
+        response.headers["ETag"] = etag
+        return response
+
     @app.get("/kbs/{kb_id}/ontology/versions")
     def list_ontology_versions(
         kb_id: str,
@@ -374,7 +397,9 @@ def create_app(
             content=body,
             media_type=media_type,
             headers={
-                "ETag": service.ontology_etag(kb_id, identity=identity),
+                "ETag": service.ontology_etag(
+                    kb_id, identity=identity, version_id=version_id
+                ),
                 "Cache-Control": DESCRIPTOR_CACHE_CONTROL,
             },
         )

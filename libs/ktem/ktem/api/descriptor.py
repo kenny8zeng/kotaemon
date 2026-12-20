@@ -44,7 +44,6 @@ from .index_store import (
     CONFIG_DESCRIPTION,
     CONFIG_EMBEDDING,
     CONFIG_KB_VERSION,
-    CONFIG_ONTOLOGY_UPDATED_AT,
     CONFIG_PROVISIONING,
     CONFIG_PROVISIONING_REASON,
     CONFIG_PROVISIONING_RETRY_AFTER,
@@ -56,6 +55,7 @@ from .index_store import (
     GRAPH_SCHEMA_VERSION,
     IndexRow,
     VectorLegFacts,
+    current_ontology_version,
     doc_count,
     faiss_store_facts,
     graph_facts,
@@ -74,6 +74,7 @@ __all__ = [
     "Descriptor",
     "build_descriptor",
     "kb_state",
+    "ontology_write_gate",
     "retrieval_gate",
     "summarize",
 ]
@@ -473,6 +474,43 @@ def retrieval_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
         )
 
 
+def ontology_write_gate(descriptor: Descriptor, settings: GroveApiSettings) -> None:
+    """Gate an ontology write: only a ``ready`` knowledge base accepts one.
+
+    ``deleting`` is gone from the data plane (404), ``rebuilding`` asks the
+    caller to come back (503 ``kb_rebuilding``), and every other non-ready
+    state -- provisioning, migration_pending, degraded -- is 503
+    ``kb_not_ready``: changing the definition while the index is not in its
+    settled shape would make the ontology and the extracted graph disagree.
+    """
+    if descriptor.state == "deleting":
+        raise GroveError("not_found", "knowledge base not found")
+    if descriptor.state == "ready":
+        return
+    if descriptor.state == "rebuilding":
+        retry_after = _int_or(
+            descriptor.index.config.get(CONFIG_REBUILDING_RETRY_AFTER),
+            DEFAULT_REBUILDING_RETRY_AFTER,
+        )
+        raise GroveError(
+            "kb_rebuilding",
+            descriptor.state_reason or "knowledge base is rebuilding",
+            retry_after_seconds=retry_after,
+        )
+    if descriptor.state == "provisioning":
+        retry_after = _int_or(
+            descriptor.index.config.get(CONFIG_PROVISIONING_RETRY_AFTER),
+            DEFAULT_PROVISIONING_RETRY_AFTER,
+        )
+    else:
+        retry_after = DEFAULT_NOT_READY_RETRY_AFTER
+    raise GroveError(
+        "kb_not_ready",
+        descriptor.state_reason or "knowledge base is not ready",
+        retry_after_seconds=retry_after,
+    )
+
+
 # --- version --------------------------------------------------------------
 
 
@@ -556,7 +594,8 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
 
     state = kb_state(settings, row, vectors, graph_node_count, graph_error)
     created_at, updated_at = kb_timestamps(row)
-    ontology_raw = stored_ontology(row.config)
+    ontology_record = current_ontology_version(row.config, updated_at)
+    ontology_raw = ontology_record.document if ontology_record else None
     ontology_document = (
         ontology_serializer.normalize_ontology(ontology_raw) if ontology_raw else None
     )
@@ -587,19 +626,19 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
         "property_count": 0,
         "updated_at": None,
     }
-    if ontology_raw and ontology_document is not None:
-        version_id = ontology_serializer.ontology_digest(ontology_raw)
+    if ontology_record is not None and ontology_document is not None:
+        version_id = ontology_record.version_id
         formats = ontology_serializer.available_formats()
-        updated = row.config.get(CONFIG_ONTOLOGY_UPDATED_AT)
+        updated = ontology_record.created_at
         ontology_block = {
             "enabled": True,
             "current_version_id": version_id,
-            "version_label": ontology_document.version,
+            "version_label": ontology_record.version_label,
             "definition_url": f"/kbs/{row.kb_id}/ontology/versions/{version_id}",
             "formats": formats,
             "class_count": ontology_document.class_count,
             "property_count": ontology_document.property_count,
-            "updated_at": _normalize_timestamp(updated) or updated_at,
+            "updated_at": _normalize_timestamp(updated) or updated or updated_at,
         }
 
     modes = list(RETRIEVAL_MODES) if reranker_tier != "degraded" else ["vector"]

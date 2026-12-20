@@ -3406,3 +3406,259 @@ def test_file_worker_recovers_interrupted_indexing_on_startup_once(
         .fetchone()
     )
     assert row == ("pending", "2026-12-11T10:00:00+08:00")
+
+
+# ---------------------------------------------------------------------------
+# ontology write + version history (API-V2 Stage 4)
+# ---------------------------------------------------------------------------
+
+#: The replacement document imported through PUT: fewer classes than ONTOLOGY so
+#: the descriptor's counts and the version label visibly change.
+IMPORTED_ONTOLOGY = {
+    "name": "AftersalesPolicy",
+    "base_uri": "https://grove.example.org/ontology/aftersales/",
+    "version": "2026-12-19",
+    "classes": [
+        {"name": "ReturnRequest", "label": "退货申请", "comment": "客户提交的退货请求"},
+        {"name": "TimeWindow", "label": "时限"},
+    ],
+    "properties": [
+        {
+            "name": "hasReturnWindow",
+            "label": "退货期限",
+            "domain": ["ReturnRequest"],
+            "range": ["TimeWindow"],
+        }
+    ],
+    "competency_questions": ["退货期限是多少天？"],
+}
+
+
+def _legacy_ontology_config() -> dict[str, Any]:
+    return {
+        "obie_ontology": json.dumps(ONTOLOGY, ensure_ascii=False),
+        "obie_ontology_updated_at": "2026-11-30T16:20:00+08:00",
+    }
+
+
+def test_put_ontology_appends_version_and_advances_descriptor(file_env, kb_store_db):
+    _insert_kb_row(kb_store_db, "2", _legacy_ontology_config())
+    client, service, runner, _ = file_env()
+
+    before = client.get("/kbs/2", headers=_auth())
+    assert before.status_code == 200
+    before_body = before.json()
+    assert before_body["state"] == "ready"
+    old_version_id = before_body["ontology"]["current_version_id"]
+    assert old_version_id.startswith("ov_")
+    legacy_list = client.get("/kbs/2/ontology/versions", headers=_auth()).json()
+    assert validate_payload("OntologyVersionList", legacy_list) == []
+    assert [item["version_id"] for item in legacy_list["items"]] == [old_version_id]
+    assert legacy_list["items"][0]["source"] == "generated"
+    assert legacy_list["items"][0]["is_current"] is True
+
+    response = client.put("/kbs/2/ontology", headers=_auth(), json=IMPORTED_ONTOLOGY)
+
+    assert response.status_code == 201
+    summary = response.json()
+    assert validate_payload("OntologyVersionSummary", summary) == []
+    assert summary["source"] == "imported"
+    assert summary["version_label"] == "2026-12-19"
+    assert summary["is_current"] is True
+    assert summary["class_count"] == 2
+    assert summary["property_count"] == 1
+    new_version_id = summary["version_id"]
+    assert new_version_id.startswith("ov_")
+    assert new_version_id != old_version_id
+    assert response.headers["Location"] == f"/kbs/2/ontology/versions/{new_version_id}"
+    assert response.headers["ETag"]
+
+    after = client.get("/kbs/2", headers=_auth())
+    assert after.status_code == 200
+    after_body = after.json()
+    assert validate_payload("KbDescriptor", after_body) == []
+    assert after_body["version"] > before_body["version"]
+    assert after_body["etag"] != before_body["etag"]
+    assert response.headers["ETag"] == after_body["etag"]
+    ontology = after_body["ontology"]
+    assert ontology["current_version_id"] == new_version_id
+    assert ontology["version_label"] == "2026-12-19"
+    assert ontology["class_count"] == 2
+    assert ontology["property_count"] == 1
+    assert ontology["definition_url"] == (f"/kbs/2/ontology/versions/{new_version_id}")
+
+    listing = client.get("/kbs/2/ontology/versions", headers=_auth()).json()
+    assert validate_payload("OntologyVersionList", listing) == []
+    assert [item["version_id"] for item in listing["items"]] == [
+        new_version_id,
+        old_version_id,
+    ]
+    assert [item["is_current"] for item in listing["items"]] == [True, False]
+    assert [item["source"] for item in listing["items"]] == [
+        "imported",
+        "generated",
+    ]
+
+    got_new = client.get(
+        f"/kbs/2/ontology/versions/{new_version_id}?format=json", headers=_auth()
+    )
+    assert got_new.status_code == 200
+    assert got_new.json() == IMPORTED_ONTOLOGY
+    assert got_new.headers["ETag"] == f'W/"{new_version_id}"'
+    got_old = client.get(
+        f"/kbs/2/ontology/versions/{old_version_id}?format=json", headers=_auth()
+    )
+    assert got_old.status_code == 200
+    assert got_old.json() == ONTOLOGY
+    assert got_old.headers["ETag"] == f'W/"{old_version_id}"'
+    current = client.get(
+        "/kbs/2/ontology/versions/current?format=json", headers=_auth()
+    )
+    assert current.status_code == 200
+    assert current.json() == IMPORTED_ONTOLOGY
+    turtle = client.get(f"/kbs/2/ontology/versions/{new_version_id}", headers=_auth())
+    assert turtle.status_code == 200
+    assert turtle.headers["content-type"].startswith("text/turtle")
+    assert ":ReturnRequest a owl:Class" in turtle.text
+
+    _, _, config = _kb_row(kb_store_db, "2")
+    assert json.loads(config["obie_ontology"]) == IMPORTED_ONTOLOGY
+    assert config["grove_ontology_current_version_id"] == new_version_id
+    versions = config["grove_ontology_versions"]
+    assert [item["version_id"] for item in versions] == [
+        old_version_id,
+        new_version_id,
+    ]
+    assert [item["source"] for item in versions] == ["generated", "imported"]
+    assert versions[1]["version_label"] == "2026-12-19"
+    assert versions[1]["document"] == IMPORTED_ONTOLOGY
+
+    # Only the definition changed: no re-extraction task is queued.
+    assert service.worker.run_once() == 0
+    assert runner.indexed == []
+
+
+def test_put_ontology_if_match_mismatch_is_409_and_writes_nothing(
+    file_env, kb_store_db
+):
+    _insert_kb_row(kb_store_db, "2")
+    client, _, _, _ = file_env()
+    before = client.get("/kbs/2", headers=_auth())
+    etag = before.headers["ETag"]
+    stale = 'W/"kb-2-v0-000000"'
+
+    response = client.put(
+        "/kbs/2/ontology",
+        headers={**_auth(), "If-Match": stale},
+        json=IMPORTED_ONTOLOGY,
+    )
+
+    assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "kb_version_stale"
+    assert error["details"] == {"expected": stale, "actual": etag}
+    assert client.get("/kbs/2/ontology/versions", headers=_auth()).json()["items"] == []
+    _, _, config = _kb_row(kb_store_db, "2")
+    assert "obie_ontology" not in config
+    assert "grove_ontology_versions" not in config
+
+    ok = client.put(
+        "/kbs/2/ontology",
+        headers={**_auth(), "If-Match": etag},
+        json=IMPORTED_ONTOLOGY,
+    )
+    assert ok.status_code == 201
+    assert ok.json()["source"] == "imported"
+    after = client.get("/kbs/2", headers=_auth()).json()
+    assert after["version"] > before.json()["version"]
+    assert after["etag"] == ok.headers["ETag"]
+
+
+def test_put_ontology_rejects_invalid_documents_with_details_field(
+    file_env, kb_store_db
+):
+    _insert_kb_row(kb_store_db, "2")
+    client, _, _, _ = file_env()
+    before = client.get("/kbs/2", headers=_auth()).json()
+    assert before["state"] == "ready"
+
+    missing = client.put("/kbs/2/ontology", headers=_auth(), json={"name": "x"})
+    assert missing.status_code == 400
+    assert missing.json()["error"]["code"] == "invalid_request"
+    assert missing.json()["error"]["details"]["field"] == "base_uri"
+
+    bad_class = client.put(
+        "/kbs/2/ontology",
+        headers=_auth(),
+        json={**IMPORTED_ONTOLOGY, "classes": [{"label": "no name"}]},
+    )
+    assert bad_class.status_code == 400
+    assert bad_class.json()["error"]["code"] == "invalid_request"
+    assert bad_class.json()["error"]["details"]["field"] == "classes[0].name"
+
+    not_object = client.put("/kbs/2/ontology", headers=_auth(), json=["x"])
+    assert not_object.status_code == 400
+    assert not_object.json()["error"]["code"] == "invalid_request"
+
+    assert client.get("/kbs/2/ontology/versions", headers=_auth()).json()["items"] == []
+    after = client.get("/kbs/2", headers=_auth()).json()
+    assert after["version"] == before["version"]
+    assert after["etag"] == before["etag"]
+
+
+def test_put_ontology_requires_admin_and_checks_scope_before_role(
+    file_env, kb_store_db
+):
+    _insert_kb_row(kb_store_db, "2")
+    _insert_kb_row(kb_store_db, "5")
+    client, _, _, _ = file_env(kb_scope=())
+    reader = client.post(
+        "/auth/tokens",
+        headers=_auth(),
+        json={"name": "只读", "role": "reader", "kb_ids": ["2"]},
+    ).json()["token"]
+    writer = client.post(
+        "/auth/tokens",
+        headers=_auth(),
+        json={"name": "可写", "role": "writer", "kb_ids": ["2"]},
+    ).json()["token"]
+
+    for token in (reader, writer):
+        forbidden = client.put(
+            "/kbs/2/ontology", headers=_auth(token), json=IMPORTED_ONTOLOGY
+        )
+        assert forbidden.status_code == 403
+        assert forbidden.json()["error"]["code"] == "forbidden"
+        out_of_scope = client.put(
+            "/kbs/5/ontology", headers=_auth(token), json=IMPORTED_ONTOLOGY
+        )
+        assert out_of_scope.status_code == 404
+        assert out_of_scope.json()["error"]["code"] == "not_found"
+
+    missing = client.put("/kbs/999/ontology", headers=_auth(), json=IMPORTED_ONTOLOGY)
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+    assert client.get("/kbs/2/ontology/versions", headers=_auth()).json()["items"] == []
+
+
+def test_put_ontology_state_gates_answer_503_and_404(file_env, kb_store_db):
+    _insert_kb_row(kb_store_db, "10", {"grove_provisioning": True})
+    _insert_kb_row(kb_store_db, "11", {"grove_rebuilding": True})
+    _insert_kb_row(kb_store_db, "12", {"grove_deleting": True})
+    client, _, _, _ = file_env()
+
+    provisioning = client.put(
+        "/kbs/10/ontology", headers=_auth(), json=IMPORTED_ONTOLOGY
+    )
+    assert provisioning.status_code == 503
+    assert provisioning.json()["error"]["code"] == "kb_not_ready"
+    assert provisioning.headers["Retry-After"] == "2"
+
+    rebuilding = client.put("/kbs/11/ontology", headers=_auth(), json=IMPORTED_ONTOLOGY)
+    assert rebuilding.status_code == 503
+    assert rebuilding.json()["error"]["code"] == "kb_rebuilding"
+    assert rebuilding.headers["Retry-After"] == "60"
+
+    deleting = client.put("/kbs/12/ontology", headers=_auth(), json=IMPORTED_ONTOLOGY)
+    assert deleting.status_code == 404
+    assert deleting.json()["error"]["code"] == "not_found"

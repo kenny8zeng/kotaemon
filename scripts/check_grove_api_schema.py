@@ -79,6 +79,7 @@ IMPLEMENTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("post", "/kbs/{kb_id}/chat"),
         ("get", "/kbs/{kb_id}/ontology/versions"),
         ("get", "/kbs/{kb_id}/ontology/versions/{version_id}"),
+        ("put", "/kbs/{kb_id}/ontology"),
     }
 )
 

@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from . import ontology as ontology_serializer
 from .config import GroveApiSettings
 from .errors import GroveError
 
@@ -59,7 +60,13 @@ __all__ = [
     "finish_provisioning",
     "delete_index_row",
     "doc_count",
+    "OntologyVersionRecord",
     "stored_ontology",
+    "stored_ontology_versions",
+    "legacy_ontology_version",
+    "resolved_ontology_versions",
+    "current_ontology_version",
+    "append_ontology_version",
     "hash_token",
     "create_token_record",
     "list_token_records",
@@ -110,6 +117,12 @@ CONFIG_KB_VERSION = "grove_kb_version"
 CONFIG_EMBEDDING = "grove_embedding"
 CONFIG_ONTOLOGY_UPDATED_AT = "obie_ontology_updated_at"
 CONFIG_ONTOLOGY = "obie_ontology"
+#: Ontology history added in v2: a JSON array of version records (oldest
+#: first) plus the id of the version currently in force. ``obie_ontology``
+#: keeps mirroring the current version so the console and extraction keep
+#: working unchanged.
+CONFIG_ONTOLOGY_VERSIONS = "grove_ontology_versions"
+CONFIG_ONTOLOGY_CURRENT_VERSION_ID = "grove_ontology_current_version_id"
 CONFIG_BUSINESS_SCENARIO = "obie_business_scenario"
 CONFIG_DESCRIPTION = "grove_description"
 
@@ -1237,6 +1250,219 @@ def stored_ontology(config: dict[str, Any]) -> Optional[dict[str, Any]]:
             return None
         return parsed if isinstance(parsed, dict) else None
     return raw if isinstance(raw, dict) else None
+
+
+# --- ontology version history --------------------------------------------
+
+_ONTOLOGY_SOURCES = ("generated", "edited", "imported")
+
+
+@dataclass(frozen=True)
+class OntologyVersionRecord:
+    """One version in the ontology history."""
+
+    version_id: str
+    version_label: str | None
+    created_at: str
+    source: str
+    document: dict[str, Any]
+
+    def to_stored(self) -> dict[str, Any]:
+        return {
+            "version_id": self.version_id,
+            "version_label": self.version_label,
+            "created_at": self.created_at,
+            "source": self.source,
+            "document": self.document,
+        }
+
+
+def _parse_ontology_version_entry(entry: Any) -> OntologyVersionRecord | None:
+    if not isinstance(entry, dict):
+        return None
+    version_id = entry.get("version_id")
+    if not isinstance(version_id, str) or not version_id:
+        return None
+    document = entry.get("document")
+    if isinstance(document, str):
+        try:
+            document = json.loads(document)
+        except ValueError:
+            return None
+    if not isinstance(document, dict):
+        return None
+    version_label = entry.get("version_label")
+    if version_label is not None and not isinstance(version_label, str):
+        version_label = None
+    created_at = entry.get("created_at")
+    if not isinstance(created_at, str):
+        created_at = ""
+    source = entry.get("source")
+    if source not in _ONTOLOGY_SOURCES:
+        source = "generated"
+    return OntologyVersionRecord(
+        version_id=version_id,
+        version_label=version_label,
+        created_at=created_at,
+        source=source,
+        document=document,
+    )
+
+
+def stored_ontology_versions(config: dict[str, Any]) -> list[OntologyVersionRecord]:
+    """The stored history array, oldest first; empty when no history exists."""
+    raw = config.get(CONFIG_ONTOLOGY_VERSIONS)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    records: list[OntologyVersionRecord] = []
+    for entry in raw:
+        record = _parse_ontology_version_entry(entry)
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def legacy_ontology_version(
+    config: dict[str, Any], fallback_created_at: str = ""
+) -> OntologyVersionRecord | None:
+    """The single version an existing kb has through ``obie_ontology`` alone.
+
+    Before v2 a knowledge base had no history keys, only the current document.
+    That document is a real version (its content-addressed id is what the v1
+    API already published), so it is reported as one item rather than a 500 or
+    an invented array of versions.
+    """
+    document = stored_ontology(config)
+    if document is None:
+        return None
+    normalized = ontology_serializer.normalize_ontology(document)
+    created_at = config.get(CONFIG_ONTOLOGY_UPDATED_AT)
+    if not isinstance(created_at, str) or not created_at.strip():
+        created_at = fallback_created_at
+    return OntologyVersionRecord(
+        version_id=ontology_serializer.ontology_digest(document),
+        version_label=normalized.version,
+        created_at=created_at or "",
+        source="generated",
+        document=document,
+    )
+
+
+def resolved_ontology_versions(
+    config: dict[str, Any], fallback_created_at: str = ""
+) -> list[OntologyVersionRecord]:
+    """History oldest first, falling back to the single legacy version."""
+    versions = stored_ontology_versions(config)
+    if versions:
+        return versions
+    legacy = legacy_ontology_version(config, fallback_created_at)
+    return [legacy] if legacy is not None else []
+
+
+def current_ontology_version(
+    config: dict[str, Any], fallback_created_at: str = ""
+) -> OntologyVersionRecord | None:
+    """The version in force, resolved from history or the legacy document."""
+    versions = stored_ontology_versions(config)
+    if versions:
+        current_id = config.get(CONFIG_ONTOLOGY_CURRENT_VERSION_ID)
+        for record in versions:
+            if record.version_id == current_id:
+                return record
+        return versions[-1]
+    return legacy_ontology_version(config, fallback_created_at)
+
+
+def _new_ontology_version_id(existing: set[str]) -> str:
+    while True:
+        candidate = f"ov_{secrets.token_hex(4)}"
+        if candidate not in existing:
+            return candidate
+
+
+def append_ontology_version(
+    kb_id: str,
+    document: dict[str, Any],
+    *,
+    version_label: str | None,
+    created_at: str,
+    source: str = "imported",
+    expected_version: int | None = None,
+) -> OntologyVersionRecord:
+    """Append ``document`` as the new current version, atomically.
+
+    Read-modify-write inside ``BEGIN IMMEDIATE``: a legacy kb's lone
+    ``obie_ontology`` is first materialised into the history so the previous
+    version stays readable after the write, then the new version is appended
+    and mirrored into ``obie_ontology`` for the console and extraction
+    pipeline. ``expected_version`` is the conditional-write guard: when the
+    stored descriptor version moved between the caller's read and this
+    transaction, nothing is written and ``409 kb_version_stale`` is raised.
+    """
+    if source not in _ONTOLOGY_SOURCES:
+        raise ValueError(f"unknown ontology source {source!r}")
+    with _write_transaction() as connection:
+        row = connection.execute(
+            "SELECT id, config FROM ktem__index WHERE id = ?",
+            (_as_index_id(kb_id),),
+        ).fetchone()
+        if row is None:
+            raise GroveError("not_found", "knowledge base not found")
+        config = _parse_config(row[1])
+        if bool(config.get(CONFIG_DELETING)):
+            raise GroveError("not_found", "knowledge base not found")
+        if expected_version is not None:
+            stored_version = config.get(CONFIG_KB_VERSION)
+            try:
+                stored_version = int(stored_version or 0)
+            except (TypeError, ValueError):
+                stored_version = 0
+            if stored_version != expected_version:
+                raise GroveError(
+                    "kb_version_stale",
+                    f"the knowledge base changed since the descriptor was read "
+                    f"(version {expected_version} -> {stored_version})",
+                    details={
+                        "expected_version": expected_version,
+                        "current_version": stored_version,
+                    },
+                )
+        versions = stored_ontology_versions(config)
+        if not versions:
+            legacy = legacy_ontology_version(config, created_at)
+            if legacy is not None:
+                versions = [legacy]
+        existing_ids = {record.version_id for record in versions}
+        version_id = _new_ontology_version_id(existing_ids)
+        record = OntologyVersionRecord(
+            version_id=version_id,
+            version_label=version_label,
+            created_at=created_at,
+            source=source,
+            document=document,
+        )
+        versions.append(record)
+        config[CONFIG_ONTOLOGY_VERSIONS] = [item.to_stored() for item in versions]
+        config[CONFIG_ONTOLOGY_CURRENT_VERSION_ID] = version_id
+        config[CONFIG_ONTOLOGY] = json.dumps(document, ensure_ascii=False)
+        config[CONFIG_ONTOLOGY_UPDATED_AT] = created_at
+        config[CONFIG_UPDATED_AT] = created_at
+        try:
+            connection.execute(
+                "UPDATE ktem__index SET config = ? WHERE id = ?",
+                (json.dumps(config, ensure_ascii=False), row[0]),
+            )
+        except sqlite3.Error as exc:
+            raise GroveError(
+                "upstream_unavailable",
+                f"cannot persist the ontology version: {exc}",
+            ) from exc
+    return record
 
 
 # --- vector leg -----------------------------------------------------------
