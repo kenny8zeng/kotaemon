@@ -185,32 +185,11 @@ git tag grove-v0.3.1 && git push origin grove-v0.3.1
 API 是机器对机器的面，鉴权（Bearer token + 角色/作用域）、错误信封、版本语义都和聊天 UI 的会话不是
 一回事，混在一起会把两者的故障模式绑在一起。
 
-| 端点                                              | 作用                         | 关键点                                                                                               |
-| ------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `GET /health`                                     | 存活 + 各依赖就绪            | 免鉴权；qdrant/falkordb/ontology/embedding/reranker/chat 分别报告（index_db 仅在索引库不可用时出现） |
-| `GET /openapi.json` / `GET /docs`                 | 契约原文 / Swagger UI        | 免鉴权；`/docs` 需浏览器能访问 CDN                                                                   |
-| `GET /auth/whoami`                                | 当前 token 身份              | 任意有效 token；返回 `token_id`/`name`/`role`/`kb_ids`/`bootstrap`                                   |
-| `POST /auth/tokens`                               | 签发管理型 token             | unscoped admin；`201`，明文只在这次响应的 `token` 出现一次                                           |
-| `GET /auth/tokens`                                | 列管理型 token               | unscoped admin；新 → 旧；不含明文/哈希，不含 bootstrap                                               |
-| `DELETE /auth/tokens/{token_id}`                  | 吊销 token                   | unscoped admin；`204`；`bootstrap` 不可吊销（409）                                                   |
-| `GET /kbs`                                        | 按 token 作用域列库          | `reader+`；游标分页、`state` 过滤；含 `provisioning`/`deleting`                                      |
-| `POST /kbs`                                       | 创建知识库（异步）           | unscoped admin；`201` + `Location`/`Retry-After`；`provisioning`；重名 409                           |
-| `GET /kbs/{kb_id}`                                | 描述对象（`KbDescriptor`）   | `reader+`；`ETag` + `If-None-Match` → 304；`schema_version="2"`；含 `index_type`/`doc_count`         |
-| `PATCH /kbs/{kb_id}`                              | 改名 / 改描述                | `admin`；`expected_version` 不符 409；重名 409；`deleting` 回 404                                    |
-| `DELETE /kbs/{kb_id}`                             | 删除知识库（异步）           | `admin`；`202` + `Location`/`Retry-After`；`deleting`；轮询直到 `GET` 回 404                         |
-| `GET /kbs/{kb_id}/files`                          | 文件列表（`FileList`）       | `reader+`；游标分页；`deleting` 的库回 404                                                           |
-| `POST /kbs/{kb_id}/files`                         | 上传文档（`multipart`）      | `writer+`；`202` + `Location`/`Retry-After`；超限 413、类型不支持 415、库未就绪 503/404              |
-| `GET /kbs/{kb_id}/files/{file_id}`                | 单文件索引状态               | `reader+`；`status`/`status_reason`/`chunk_count` 轮询对象                                           |
-| `DELETE /kbs/{kb_id}/files/{file_id}`             | 同步删除文档                 | `writer+`；`204`（清 source/docstore/向量/图腿）；重复删 404                                         |
-| `PUT /kbs/{kb_id}/ontology`                       | 写入本体（追加新版本）       | `admin`；`If-Match` 不符 409；`201` + `Location`/`ETag`；只改定义，不触发重抽                        |
-| `GET /kbs/{kb_id}/ontology/versions`              | 本体版本列表                 | `reader+`；新 → 旧；`current`/`is_current` 标记现行版本                                              |
-| `GET /kbs/{kb_id}/ontology/versions/{version_id}` | 本体定义（`format=`）        | 默认 `turtle`。`json`/`turtle` **总是**可用；`rdfxml`/`json-ld` 需 rdflib，缺失时不列出且请求回 406  |
-| `POST /kbs/{kb_id}/search`                        | 检索 → `RetrievedChunk` 列表 | `reader+`；走 `SemanticaRetrievalPipeline`；响应含 `mode`/`reranked_by`/`degraded`                   |
-| `POST /kbs/{kb_id}/chat`                          | 检索 + 生成 + 引文           | `reader+`；需 `GROVE_CHAT_*`；响应含 `grounded`/`degraded`/`model`                                   |
-
-契约权威是 [grove-openapi.yaml](grove-openapi.yaml)。**接入方请读 [docs/INTEGRATION.md](docs/INTEGRATION.md)**
-（完整接入指南：两个入口、鉴权与角色、端点表、知识库/文档/本体写、状态与错误码、路径 A/B 选型与
-semantica 实例用法），本文只写部署侧。
+契约权威是仓库内 [grove-openapi.yaml](grove-openapi.yaml)（v2：21 个 operation / 42 个 schema）；
+在线入口都在 **API 入口**、免 token：`<API 入口>/openapi.json`（契约原文）、`<API 入口>/docs`
+（Swagger UI，需浏览器能访问 CDN）。端点、字段、状态码、错误码**一律以 OpenAPI 为准**；端点
+速查表（method / path / 作用 / 最低角色 / operationId）、鉴权判定顺序与接入写法见
+[docs/INTEGRATION.md](docs/INTEGRATION.md)，本文只写部署侧。
 
 > **契约版本提示**：`grove-openapi.yaml` 与 `libs/ktem/ktem/api/` 已同步到 **v2**
 > （`info.version: 2.0.0`，21 个 operation / 42 个 schema，新增角色化 token、知识库/文档写端点与
