@@ -2822,6 +2822,62 @@ def test_default_runner_creates_and_removes_tables_and_storage(
     assert not (semantica / f"index_{row.kb_id}").exists()
 
 
+def test_default_runner_provision_and_delete_evict_vector_store_cache_and_files(
+    kb_store_db, tmp_path, monkeypatch
+):
+    from ktem.index.file.semantica import pipelines
+    from theflow.settings import settings as flowsettings
+
+    monkeypatch.setenv("GROVE_VECTOR_BACKEND", "faiss")
+    monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path / "user_data"))
+    monkeypatch.setattr(
+        flowsettings,
+        "KH_FILESTORAGE_PATH",
+        str(tmp_path / "user_data" / "files"),
+    )
+    settings = GroveApiSettings(api_key=API_KEY, vector_backend="faiss")
+    row = create_index_row(
+        name="runner-reuse-test",
+        index_type="ktem.index.file.semantica.SemanticaFileIndex",
+        config={"grove_provisioning": True},
+    )
+    collection = f"kh_index_{row.kb_id}"
+    cache = {("qdrant", collection): object(), ("qdrant", "kh_index_2"): object()}
+    verified = {("qdrant", collection)}
+    monkeypatch.setattr(pipelines, "_semantica_stores", cache)
+    monkeypatch.setattr(pipelines, "_semantica_verified_stores", verified)
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "CREATE TABLE grove__files (file_id TEXT PRIMARY KEY, kb_id TEXT)"
+    )
+    connection.execute("INSERT INTO grove__files VALUES ('stale', ?)", (row.kb_id,))
+    connection.execute("INSERT INTO grove__files VALUES ('other', '2')")
+    connection.commit()
+    connection.close()
+
+    runner = KbTaskRunner(settings)
+    runner.provision(row)
+
+    # A reused kb id must not inherit the old files or vector-store client.
+    assert ("qdrant", collection) not in cache
+    assert ("qdrant", "kh_index_2") in cache
+    assert ("qdrant", collection) not in verified
+    connection = sqlite3.connect(kb_store_db)
+    rows = [
+        tuple(row)
+        for row in connection.execute(
+            "SELECT file_id, kb_id FROM grove__files ORDER BY file_id"
+        )
+    ]
+    connection.close()
+    assert rows == [("other", "2")]
+
+    suffixed = ("faiss", f"{collection}--api-model")
+    cache[suffixed] = object()
+    runner.delete(row)
+    assert suffixed not in cache
+
+
 def test_kb_worker_settings_default_to_enabled_with_env_override(monkeypatch):
     monkeypatch.delenv("GROVE_KB_WORKER", raising=False)
     monkeypatch.delenv("GROVE_KB_WORKER_POLL_SECONDS", raising=False)

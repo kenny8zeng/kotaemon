@@ -308,6 +308,30 @@ def _delete_graph(collection: str) -> None:
         logger.warning("graph cleanup skipped for %s: %s", graph_name, exc)
 
 
+def _evict_vector_store_cache(collection: str) -> None:
+    """Best-effort eviction of the cached semantica vector store for a collection.
+
+    The process-wide store cache holds a client bound to one collection (e.g.
+    a Qdrant collection name). After deleting the collection -- and before a
+    new kb reuses its id -- the stale client must go, or the first write
+    404s against a collection that no longer exists.
+    """
+    collection_name = collection.split("--", 1)[0]
+    try:
+        from ktem.index.file.semantica.pipelines import _evict_vector_store
+    except Exception as exc:  # noqa: BLE001 - import may be unavailable
+        logger.warning(
+            "vector store cache unavailable for %s: %s", collection_name, exc
+        )
+        return
+    try:
+        _evict_vector_store(collection_name)
+    except Exception as exc:  # noqa: BLE001 - cleanup must not block lifecycle
+        logger.warning(
+            "vector store cache eviction skipped for %s: %s", collection_name, exc
+        )
+
+
 def _has_index_artifacts(row: IndexRow, file_id: str) -> bool:
     """Whether the kb's source/relation ledger still holds rows for this file."""
     kb_id = _safe_kb_id(str(row.kb_id))
@@ -358,8 +382,14 @@ class KbTaskRunner:
         self.settings = settings
 
     def provision(self, row: IndexRow) -> None:
+        kb_id = str(row.kb_id)
+        # A new kb may reuse a deleted kb's id: drop any leftover file rows
+        # and cached vector-store client bound to the old collection first.
+        _delete_file_records(kb_id)
+        for collection in _collection_names(row):
+            _evict_vector_store_cache(collection)
         _create_index_tables(row)
-        _create_storage_dir(str(row.kb_id))
+        _create_storage_dir(kb_id)
 
     def delete(self, row: IndexRow) -> None:
         kb_id = str(row.kb_id)
@@ -373,6 +403,7 @@ class KbTaskRunner:
                 _delete_faiss_store(collection)
             if row.index_type == SEMANTICA_INDEX_TYPE:
                 _delete_graph(collection)
+            _evict_vector_store_cache(collection)
 
     def _build_index(self, row: IndexRow):
         """Build the kb's index object from DB config, independent of the UI."""

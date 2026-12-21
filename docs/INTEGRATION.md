@@ -87,6 +87,7 @@ curl -s -X POST "$GROVE_API_BASE/kbs/2/search" -H "Authorization: Bearer $GROVE_
 
   - `deleting` 的非对称是**有意**的：控制面读（`GET /kbs`、`GET /kbs/{kb_id}`）仍能看到 `state: deleting`，数据面（检索/问答/文件/本体）与其余写操作一律 `404`（再次 `DELETE /kbs/{kb_id}` 仍幂等回 `202`）；**以 `GET /kbs/{kb_id}` 变 404 作为删除完成信号**（不是看 DELETE 响应）。
   - **空库 `degraded` + `vectors: null` 是正常的**：新建库 provisioning 完成后还没有第一篇文档，此时允许上传第一篇（`POST .../files` 202）与删除文件；索引完成后向量/图腿就绪、通常转 `ready`。但无向量时检索/问答 `503 kb_not_ready`，本体写要求 `state == "ready"`。
+  - **向量由 Semantica Collection 的文档导入内置产生**：建库后、首次上传前 `vectors: null` / `degraded` 是正常态；上传并索引完成会自动创建该 kb 的 Qdrant 集合与 FalkorDB 图（集合名 `kh_index_{id}`），**不需要**另建/另导 File Collection，也不需要手动建 Qdrant 集合。
   - `state_reason` / `status_reason` 是人读原因，**不要解析**。
 
 - **`version` 是计数器**：描述内容变了才 +1（`etag` 由它派生）；`state = deleting` 时描述对象仍回 `200`，拆除完成才 `404`。缓存描述对象并分钟级轮询；`/search`、`/chat` 的 `kb_version` 与缓存 `version` 不一致时立刻重拉。

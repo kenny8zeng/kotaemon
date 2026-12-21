@@ -491,6 +491,26 @@ def _evict_graph_store(collection_name: str) -> None:
         _semantica_graphs.pop((host, port, collection_name), None)
 
 
+def _evict_vector_store(collection_name: str) -> None:
+    """Drop cached vector stores bound to ``collection_name``.
+
+    Cache entries are keyed by (backend, collection) and hold a client bound
+    to that collection (a Qdrant collection name or a faiss directory); a
+    faiss entry may carry a provider/model suffix (``<collection>--...``).
+    Deleting the collection and reusing the id later would otherwise hand the
+    new index a client pointing at the removed Qdrant collection (404 on the
+    first write), so every key matching this collection is evicted.
+    """
+    base = collection_name.split("--", 1)[0]
+    with _semantica_lock:
+        for key in list(_semantica_stores):
+            if key[1] == collection_name or key[1].split("--", 1)[0] == base:
+                _semantica_stores.pop(key, None)
+        for key in list(_semantica_verified_stores):
+            if key[1] == collection_name or key[1].split("--", 1)[0] == base:
+                _semantica_verified_stores.discard(key)
+
+
 def _delete_graph_nodes_for_files(
     collection_name: str, file_ids: list[str]
 ) -> dict[str, int]:

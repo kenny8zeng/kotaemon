@@ -153,6 +153,7 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 `GROVE_KB_WORKER=false` 可关闭该线程；`GROVE_KB_WORKER_POLL_SECONDS` 调轮询间隔（默认 2 秒）。
 上传大小上限由 `GROVE_MAX_UPLOAD_BYTES` 控制（默认 50 MiB）；超限 413 `payload_too_large`。
 空库（`degraded` 且尚无向量腿）允许上传第一篇文档，索引完成后转为 `ready`。
+**向量由 Semantica Collection 的文档导入内置产生**：建库后、首次上传前 `vectors:null`/`degraded` 是正常；上传并索引完成会自动创建该 kb 的 Qdrant 集合与 FalkorDB 图（集合名 `kh_index_{id}`），**不需要**另建/另导 File Collection，也不需要手动建 Qdrant 集合。
 
 镜像自带 `HEALTHCHECK`（`scripts/grove_healthcheck.py`），分别报告 sidecar、模型、reranker
 档位与各依赖；FalkorDB/Qdrant 不通即 unhealthy。
@@ -176,7 +177,7 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 `import semantica`）。
 
 ```bash
-git tag grove-v0.3.1 && git push origin grove-v0.3.1
+git tag grove-v0.3.2 && git push origin grove-v0.3.2
 ```
 
 ## 知识库即服务 API
@@ -194,7 +195,7 @@ API 是机器对机器的面，鉴权（Bearer token + 角色/作用域）、错
 > **契约版本提示**：`grove-openapi.yaml` 与 `libs/ktem/ktem/api/` 已同步到 **v2**
 > （`info.version: 2.0.0`，21 个 operation / 42 个 schema，新增角色化 token、知识库/文档写端点与
 > 本体写入；设计见 [docs/API_V2_DESIGN.md](docs/API_V2_DESIGN.md)）。线上发布标签为
-> `grove-v0.3.1`；`scripts/check_grove_api_schema.py` 结构校验与 schema parity 均为 PASS。
+> `grove-v0.3.2`；`scripts/check_grove_api_schema.py` 结构校验与 schema parity 均为 PASS。
 
 ### 鉴权与凭证（v2）
 

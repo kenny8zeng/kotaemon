@@ -23,6 +23,7 @@ from .pipelines import (
     SemanticaVectorStoreFacade,
     _delete_collection_graph,
     _evict_graph_store,
+    _evict_vector_store,
     _get_vector_store,
     _semantica_lock,
     semantica_store_dir,
@@ -30,6 +31,22 @@ from .pipelines import (
 from .vector_backend import collection_name_for, vector_backend_name
 
 logger = logging.getLogger(__name__)
+
+
+def _delete_grove_file_records(kb_id: str) -> None:
+    """Best-effort removal of the API's ``grove__files`` rows for this kb.
+
+    The API's file ledger lives outside the index tables; a console delete
+    never runs the API worker's teardown, so it is cleared here as well. If
+    the API package is unavailable (e.g. a bare UI process) or the table does
+    not exist, only a warning is printed -- cleanup must not block deletes.
+    """
+    try:
+        from ktem.api.worker import _delete_file_records
+
+        _delete_file_records(str(kb_id))
+    except Exception as exc:  # noqa: BLE001 - cleanup must not block deletes
+        print(f"[Semantica] grove__files cleanup skipped for kb {kb_id!r}: {exc}")
 
 
 class SemanticaFileIndex(FileIndex):
@@ -176,6 +193,13 @@ class SemanticaFileIndex(FileIndex):
                 f"[Semantica] FalkorDB graph cleanup skipped for "
                 f"{collection_name!r}: {exc}"
             )
+        # The vector store cache holds a client bound to this collection; the
+        # id may be reused by a new kb, which must not inherit it (faiss too).
+        _evict_vector_store(collection_name)
+        # Console deletes bypass the API worker, so the API's per-kb file
+        # ledger (grove__files) must be cleared here or an id-reusing kb would
+        # inherit the deleted kb's file rows as phantom entries.
+        _delete_grove_file_records(str(self.id))
 
     def get_indexing_pipeline(self, settings, user_id) -> BaseFileIndexIndexing:
         """Define the interface of the indexing pipeline"""
