@@ -107,9 +107,7 @@ def plan_migration(
                 continue
             file_id, file_name = parts[1], parts[2]
             target = s3_store.upload_key(kb_id, file_id, file_name)
-            items.append(
-                MigrationItem("upload", source, target, source.stat().st_size)
-            )
+            items.append(MigrationItem("upload", source, target, source.stat().st_size))
         elif "/" not in tail and _SHA256_NAME.match(tail):
             target = s3_store.canonical_key(kb_id, tail)
             items.append(

@@ -22,11 +22,10 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
-
 from ktem.file_store import get_file_store, reset_file_store_cache, sha256_bytes
 from ktem.index.file import pipelines as file_pipelines
 from ktem.index.file.base import BaseFileIndexIndexing
+from sqlalchemy.orm import Session
 
 API_KEY = "test-key-not-a-real-secret-0123456789"
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -65,9 +64,7 @@ class FakeS3Client:
         if MaxKeys is not None:
             keys = keys[:MaxKeys]
         return {
-            "Contents": [
-                {"Key": key, "Size": len(self.objects[key])} for key in keys
-            ],
+            "Contents": [{"Key": key, "Size": len(self.objects[key])} for key in keys],
             "IsTruncated": False,
         }
 
@@ -136,9 +133,8 @@ def _prepare_kb_db(tmp_path: Path, monkeypatch, kb_id: str = "2") -> Path:
 
 
 def _api_bundle(tmp_path, monkeypatch, *, max_upload_bytes: int = 1024 * 1024):
-    from theflow.settings import settings as flowsettings
-
     from ktem.api.index_store import VectorLegFacts
+    from theflow.settings import settings as flowsettings
 
     files_root = tmp_path / "user_data" / "files"
     monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path / "user_data"))
@@ -313,9 +309,7 @@ def test_s3_upload_stores_object_and_no_local_original(s3_env, tmp_path, monkeyp
     )
     assert response.status_code == 202
     accepted = response.json()
-    upload_key = (
-        f"grove/2/uploads/{accepted['file_id']}/示例%20文档.md"
-    )
+    upload_key = f"grove/2/uploads/{accepted['file_id']}/示例%20文档.md"
     assert list(s3_env.objects) == [upload_key]
     assert s3_env.objects[upload_key] == data
     rows = _file_rows(db_path)
@@ -346,8 +340,7 @@ def test_s3_upload_over_limit_still_answers_413_without_objects(
     assert s3_env.objects == {}
     connection = sqlite3.connect(db_path)
     table_exists = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-        "AND name = 'grove__files'"
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' " "AND name = 'grove__files'"
     ).fetchone()
     if table_exists is not None:
         count = connection.execute("SELECT COUNT(*) FROM grove__files").fetchone()[0]
@@ -355,9 +348,7 @@ def test_s3_upload_over_limit_still_answers_413_without_objects(
     connection.close()
 
 
-def test_index_file_local_mode_writes_canonical_and_drops_upload(
-    tmp_path, monkeypatch
-):
+def test_index_file_local_mode_writes_canonical_and_drops_upload(tmp_path, monkeypatch):
     from ktem.api.config import GroveApiSettings
     from ktem.api.index_store import FileRecord, IndexRow
     from ktem.api.worker import KbTaskRunner
@@ -465,21 +456,21 @@ def test_console_store_file_and_delete_refcount_use_the_store(
             )
         )
         session.commit()
-    assert file_pipelines._release_canonical_original(
-        source_cls, pipeline.FSPath, sha
-    ) is False
+    assert (
+        file_pipelines._release_canonical_original(source_cls, pipeline.FSPath, sha)
+        is False
+    )
     assert canonical_key in s3_env.objects
     with Session(engine) as session:
         session.execute(
             source_cls.__table__.delete().where(source_cls.id == "other-file")
         )
-        session.execute(
-            source_cls.__table__.delete().where(source_cls.id == file_id)
-        )
+        session.execute(source_cls.__table__.delete().where(source_cls.id == file_id))
         session.commit()
-    assert file_pipelines._release_canonical_original(
-        source_cls, pipeline.FSPath, sha
-    ) is True
+    assert (
+        file_pipelines._release_canonical_original(source_cls, pipeline.FSPath, sha)
+        is True
+    )
     assert canonical_key not in s3_env.objects
 
 
@@ -504,11 +495,7 @@ def test_local_mode_upload_keeps_legacy_layout(tmp_path, monkeypatch):
     assert stored.is_file()
     assert files_root in stored.parents
     assert stored.read_bytes() == b"# title\n\nbody"
-    canonical = (
-        files_root
-        / "index_2"
-        / hashlib.sha256(b"# title\n\nbody").hexdigest()
-    )
+    canonical = files_root / "index_2" / hashlib.sha256(b"# title\n\nbody").hexdigest()
     assert not canonical.exists()
 
 
@@ -553,7 +540,6 @@ def test_s3_missing_or_unknown_config_fails_startup(monkeypatch):
     monkeypatch.setenv("GROVE_S3_SECRET_ACCESS_KEY", "sk")
     assert file_store.validate_file_store() == "s3"
     assert file_store.file_store_problems() == []
-
 
 
 def test_settings_read_file_store_defaults_and_env(tmp_path, monkeypatch):
@@ -697,11 +683,11 @@ def _index_file_setup(s3_env, tmp_path, monkeypatch, *, fail: bool = False):
 
     loader = _FakeLoader(fail=fail)
     pipeline = _FakeDocPipeline(source_cls, tmp_path / "files" / "index_2", loader)
-    index = SimpleNamespace(
-        get_indexing_pipeline=lambda settings, user_id: pipeline
-    )
+    index = SimpleNamespace(get_indexing_pipeline=lambda settings, user_id: pipeline)
     runner = KbTaskRunner(
-        GroveApiSettings(api_key=API_KEY, vector_backend="faiss", kb_worker_enabled=False),
+        GroveApiSettings(
+            api_key=API_KEY, vector_backend="faiss", kb_worker_enabled=False
+        ),
         file_store=get_file_store(),
     )
     monkeypatch.setattr(runner, "_build_index", lambda row: index)
@@ -748,9 +734,17 @@ def _source_rows(db_path: Path, kb_id: str = "2") -> list[tuple]:
 def test_index_file_writes_canonical_drops_upload_and_cleans_temp(
     s3_env, tmp_path, monkeypatch
 ):
-    runner, row, record, store, upload_key, loader, pipeline, db_path, tmp_root = (
-        _index_file_setup(s3_env, tmp_path, monkeypatch)
-    )
+    (
+        runner,
+        row,
+        record,
+        store,
+        upload_key,
+        loader,
+        pipeline,
+        db_path,
+        tmp_root,
+    ) = _index_file_setup(s3_env, tmp_path, monkeypatch)
     data = b"# title\n\nbody"
     sha = __import__("hashlib").sha256(data).hexdigest()
     assert runner.index_file(row, record) == 0
@@ -770,12 +764,18 @@ def test_index_file_writes_canonical_drops_upload_and_cleans_temp(
     assert not (tmp_path / "files" / "index_2").exists()
 
 
-def test_index_file_failure_keeps_upload_and_cleans_temp(
-    s3_env, tmp_path, monkeypatch
-):
-    runner, row, record, store, upload_key, loader, _pipeline, _db, tmp_root = (
-        _index_file_setup(s3_env, tmp_path, monkeypatch, fail=True)
-    )
+def test_index_file_failure_keeps_upload_and_cleans_temp(s3_env, tmp_path, monkeypatch):
+    (
+        runner,
+        row,
+        record,
+        store,
+        upload_key,
+        loader,
+        _pipeline,
+        _db,
+        tmp_root,
+    ) = _index_file_setup(s3_env, tmp_path, monkeypatch, fail=True)
     with pytest.raises(RuntimeError, match="bad document"):
         runner.index_file(row, record)
     assert upload_key in s3_env.objects
@@ -812,7 +812,9 @@ def test_delete_file_refcounts_canonical_original(s3_env, tmp_path, monkeypatch)
     store.put_bytes(store.upload_key("2", "file-2", "b.md"), b"shared original")
 
     runner = KbTaskRunner(
-        GroveApiSettings(api_key=API_KEY, vector_backend="faiss", kb_worker_enabled=False),
+        GroveApiSettings(
+            api_key=API_KEY, vector_backend="faiss", kb_worker_enabled=False
+        ),
         file_store=store,
     )
 
@@ -860,12 +862,11 @@ def test_delete_file_refcounts_canonical_original(s3_env, tmp_path, monkeypatch)
 
 
 def test_kb_delete_clears_only_that_kb_prefix(s3_env, tmp_path, monkeypatch):
-    from theflow.settings import settings as flowsettings
-
     from ktem.api.config import GroveApiSettings
     from ktem.api.index_store import IndexRow
     from ktem.api.worker import KbTaskRunner
     from ktem.file_store import get_file_store
+    from theflow.settings import settings as flowsettings
 
     monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path / "user_data"))
     db_path = tmp_path / "empty.db"
@@ -881,7 +882,9 @@ def test_kb_delete_clears_only_that_kb_prefix(s3_env, tmp_path, monkeypatch):
         }
     )
     runner = KbTaskRunner(
-        GroveApiSettings(api_key=API_KEY, vector_backend="faiss", kb_worker_enabled=False),
+        GroveApiSettings(
+            api_key=API_KEY, vector_backend="faiss", kb_worker_enabled=False
+        ),
         file_store=store,
     )
     row = IndexRow(
@@ -949,9 +952,7 @@ def test_backfill_adds_sha256_column_and_fills_legacy_rows(tmp_path, monkeypatch
 
     assert backfill_all_files() == 0
     connection = sqlite3.connect(db_path)
-    columns = {
-        row[1] for row in connection.execute("PRAGMA table_info(grove__files)")
-    }
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(grove__files)")}
     sha256_value = connection.execute(
         "SELECT sha256 FROM grove__files WHERE file_id = 'legacy-1'"
     ).fetchone()[0]

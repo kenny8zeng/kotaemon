@@ -224,9 +224,7 @@ def validate_file_store() -> str:
     """Raise :class:`ValueError` when the file store configuration is unusable."""
     problems = file_store_problems()
     if problems:
-        raise ValueError(
-            "Grove file storage cannot start: " + "; ".join(problems)
-        )
+        raise ValueError("Grove file storage cannot start: " + "; ".join(problems))
     return file_store_mode()
 
 
@@ -245,9 +243,7 @@ def _s3_settings_from_env() -> dict[str, Any]:
         f"{name} is empty" for name in S3_REQUIRED_ENV_VARS if not _setting(name)
     ]
     if problems:
-        raise ValueError(
-            f"{FILE_STORE_ENV_VAR}=s3 requires: " + "; ".join(problems)
-        )
+        raise ValueError(f"{FILE_STORE_ENV_VAR}=s3 requires: " + "; ".join(problems))
     prefix = _setting(S3_PREFIX_ENV_VAR) or DEFAULT_S3_PREFIX
     return {
         "endpoint": _setting(S3_ENDPOINT_ENV_VAR),
@@ -344,9 +340,7 @@ class LocalFileStore(FileStore):
 
     def _path_for(self, key: str) -> Path:
         text = str(key).replace("\\", "/").strip("/")
-        if not text or any(
-            part in ("", ".", "..") for part in text.split("/")
-        ):
+        if not text or any(part in ("", ".", "..") for part in text.split("/")):
             raise ValueError(f"invalid local storage key {key!r}")
         return self.base / text
 
@@ -558,9 +552,7 @@ class S3FileStore(FileStore):
             if token:
                 kwargs["ContinuationToken"] = token
             response = client.list_objects_v2(**kwargs)
-            keys.extend(
-                str(item["Key"]) for item in response.get("Contents", []) or []
-            )
+            keys.extend(str(item["Key"]) for item in response.get("Contents", []) or [])
             if not response.get("IsTruncated"):
                 break
             token = response.get("NextContinuationToken")
@@ -597,8 +589,7 @@ class S3FileStore(FileStore):
 
     def upload_prefix(self, kb_id: str, file_id: str) -> str:
         return (
-            f"{self.prefix}{_safe_kb_id(kb_id)}/uploads/"
-            f"{_safe_file_id(file_id)}/"
+            f"{self.prefix}{_safe_kb_id(kb_id)}/uploads/" f"{_safe_file_id(file_id)}/"
         )
 
     def kb_prefix(self, kb_id: str) -> str:
