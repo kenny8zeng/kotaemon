@@ -38,6 +38,7 @@ uv venv --python 3.12 .semantica-venv
 uv pip install --python .semantica-venv/bin/python "semantica==0.7.0" "falkordb>=1.8" qdrant-client faiss-cpu
 
 # 2) 自测：不需要任何应用或客户数据，自建知识库 → 起服务 → 打全部端点 → 清理
+#    （跑在 run 级临时 DB + selftest/<run-id>/ S3 前缀，见「自测与契约校验」）
 GROVE_API_KEY=$(openssl rand -hex 24) .venv/bin/python scripts/grove_selftest.py
 
 # 3) 起 API 服务
@@ -46,7 +47,7 @@ set -a; . ./grove.env; set +a
 .venv/bin/python -m ktem.api          # 默认 127.0.0.1:8081
 ```
 
-自测通过（`SELFTEST PASSED: 589/589 checks`）说明这套部署是可用的。
+自测通过（`SELFTEST PASSED: 595/595 checks`）说明这套部署是可用的。
 
 ## 架构
 
@@ -251,7 +252,7 @@ Bearer token 鉴权（除 `GET /health`、`GET /openapi.json`、`GET /docs` 外�
 ```bash
 # 一键自测（v2）：自造知识库 → 起服务 → 打全部 21 个 operation → 清理（不需应用、不需客户数据）
 .venv/bin/python scripts/grove_selftest.py
-# 通过时输出 SELFTEST PASSED: 589/589 checks
+# 通过时输出 SELFTEST PASSED: 595/595 checks（S3 模式含 1 项前缀清理断言）
 
 # 契约一致性：逐 schema/字段比对代码与 spec（应输出 structure PASS + schema parity PASS）
 .venv/bin/python scripts/check_grove_api_schema.py --spec grove-openapi.yaml
@@ -260,11 +261,35 @@ Bearer token 鉴权（除 `GET /health`、`GET /openapi.json`、`GET /docs` 外�
 .venv/bin/python scripts/smoke_console_flow.py --help
 ```
 
-自测覆盖（589 checks）：鉴权 401 / 角色 403 / 越权 404、`ETag`→304、请求校验 400、
+自测覆盖（S3 模式 595 checks；本地文件存储为 594）：鉴权 401 / 角色 403 / 越权 404、`ETag`→304、请求校验 400、
 `kb_version_stale` 409 / `conflict` 409、`kb_rebuilding` / `kb_not_ready` 503（真的写
 `grove_rebuilding` 与空库触发）、token 签发/列表/吊销与 bootstrap 不可吊销、知识库
 创建/改名/删除（`provisioning`/`deleting` 轮询）、文档上传/轮询/删除（含空库首篇）、本体
 版本读写与 turtle 导出 3 个类不塌陷 + rdflib 往返、`version` 计数器稳定与推进。
+
+自测隔离（不会碰线上数据）：
+
+- 每次运行在 run 级临时目录（默认系统 temp；`--workdir DIR` 指定父目录）下建独立 sqlite：
+  `GROVE_INDEX_DB` 指向它，`flowsettings` 的 `KH_APP_DATA_DIR` / `KH_USER_DATA_DIR` /
+  `KH_DATABASE` / `KH_FILESTORAGE_PATH` / docstore / vectorstore 路径也全部改到该目录，
+  不写 `ktem_app_data`。
+- 临时 `ktem__index` 先写入 id=9000 哨兵行，使 `POST /kbs` 分配的 kb id 全部 ≥ 9001
+  （不撞共享后端里的 `kh_index_{id}` 集合/图）；创建时即断言 id ≥ 9001，结束时删哨兵与
+  临时 DB（`--keep` 除外，它会打印保留的 workdir）。
+- `GROVE_FILE_STORE=s3` 时把 `GROVE_S3_PREFIX` 强制覆盖成 `selftest/<run-id>/`（绝不用部署的
+  `grove/`），其余 `GROVE_S3_*`（endpoint / bucket / region / access key / secret /
+  path-style）从环境继承；结束时删除该前缀并断言残留 0。
+- 允许指向外部/共享后端，但启动时打印后端地址、kb id 区间（≥9001）与 S3 前缀；检测到
+  `KH_SEMANTICA_QDRANT_URL` / `KH_SEMANTICA_GRAPH_HOST`（或 S3 endpoint）非 loopback 时打印
+  `running against external/shared backends (isolated by temp DB + id≥9001 + own S3 prefix)`。
+
+运行需要的环境变量：`GROVE_VECTOR_BACKEND`、对应向量/图后端的 `KH_SEMANTICA_*`（如
+`KH_SEMANTICA_QDRANT_URL` / `KH_SEMANTICA_GRAPH_HOST` / `KH_SEMANTICA_GRAPH_PORT` 及凭证）、
+embedding/rerank 配置（`KH_GROVE_EMBEDDING_*` / `GROVE_EMBEDDING_DIMENSION` /
+`KH_SEMANTICA_RERANKER_BACKEND` / `KH_GROVE_RERANK_*`，本地模型需已有快照）；
+`GROVE_FILE_STORE=s3` 时还需 `GROVE_S3_ENDPOINT` / `GROVE_S3_BUCKET` / `GROVE_S3_REGION` /
+`GROVE_S3_ACCESS_KEY_ID` / `GROVE_S3_SECRET_ACCESS_KEY` / `GROVE_S3_PATH_STYLE`
+（`GROVE_S3_PREFIX` 无需配置且会被覆盖）。
 
 ### 文件表与旧文档回填
 

@@ -31,16 +31,35 @@ Usage (from the repository root):
 
     GROVE_API_KEY=$(openssl rand -hex 24) .venv/bin/python scripts/grove_selftest.py
 
+Isolation: the self-test never shares state with a running deployment. It
+creates a run-scoped temporary workdir (under the system temp dir, or
+``--workdir``), points ``GROVE_INDEX_DB`` and the app's data/docstore/vectorstore
+paths at that workdir (never ``ktem_app_data``), and seeds the temporary
+``ktem__index`` table with a sentinel row at id 9000 so every kb created by
+``POST /kbs`` gets an id >= 9001. With ``GROVE_FILE_STORE=s3`` it also overrides
+``GROVE_S3_PREFIX`` to ``selftest/<run-id>/`` -- never the deployment's
+``grove/`` -- while inheriting endpoint/bucket/region/keys/path-style from the
+environment. At the end the run deletes the KB data, removes the S3 prefix
+(asserting zero leftovers), removes the sentinel and deletes the temporary DB.
+Shared/external backends are allowed but announced at startup with the
+addresses, the isolated kb id range and the S3 prefix in use.
+
 Exit code is 0 only when every check passed. ``--keep`` leaves the temporary
-knowledge bases behind, and ``--status-file`` writes a machine-readable summary
-(used by the release checks, which run this under ``nohup``).
+knowledge bases and workdir behind, and ``--status-file`` writes a
+machine-readable summary (used by the release checks, which run this under
+``nohup``).
 
 This script indexes real documents, so it needs the embedding model, a reachable
 FalkorDB, and a reachable vector backend selected by ``GROVE_VECTOR_BACKEND``
 (``qdrant`` uses ``KH_SEMANTICA_QDRANT_URL``; ``faiss`` uses the local store
-directory). The descriptor's vector leg is checked against that configured
-backend and its measured collection / store directory, so a descriptor that
-reports another backend, a fictitious leg or a wrong dimension fails.
+directory), plus the embedding/rerank variables (``KH_GROVE_EMBEDDING_*`` /
+``GROVE_EMBEDDING_DIMENSION`` / ``KH_SEMANTICA_RERANKER_BACKEND`` /
+``KH_GROVE_RERANK_*``). With ``GROVE_FILE_STORE=s3`` it needs every
+``GROVE_S3_*`` variable except the prefix (``GROVE_S3_PREFIX`` is always
+replaced by the run-scoped prefix). The descriptor's vector leg is checked
+against that configured backend and its measured collection / store directory,
+so a descriptor that reports another backend, a fictitious leg or a wrong
+dimension fails.
 """
 
 from __future__ import annotations
@@ -51,11 +70,14 @@ import os
 import secrets
 import shutil
 import socket
+import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
@@ -130,6 +152,17 @@ SELFTEST_MAX_UPLOAD_BYTES = 256 * 1024
 #: deterministic window for the lifecycle gate assertions (provisioning /
 #: rebuilding / deleting flags written directly into the KB config).
 WORKER_POLL_SECONDS = 30
+
+#: The temporary index database carries a sentinel row at this id, so SQLite
+#: assigns every selftest kb an id >= ``MIN_SELFTEST_KB_ID`` (9001). That keeps
+#: ``kh_index_{id}`` collections/graphs out of the id range a deployment uses.
+SENTINEL_KB_ID = 9000
+MIN_SELFTEST_KB_ID = 9001
+#: Deliberately outside both the UI-style names and ``RESERVED_NAME_PREFIX``:
+#: the pre-clean must never delete the sentinel before the run starts.
+SENTINEL_KB_NAME = "__grove_selftest_id_sentinel__"
+#: Root of the run-scoped S3 prefix: ``selftest/<run-id>/``, never ``grove/``.
+SELFTEST_S3_PREFIX_ROOT = "selftest"
 
 
 class Checker:
@@ -251,6 +284,212 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def selftest_s3_prefix(run_id: str) -> str:
+    """The run-scoped S3 prefix; never the deployment's configured prefix."""
+    return f"{SELFTEST_S3_PREFIX_ROOT}/{run_id}/"
+
+
+def is_selftest_kb_id(kb_id: str) -> bool:
+    """Whether a kb id is inside the id range isolated by the temp DB sentinel."""
+    return str(kb_id).isdigit() and int(kb_id) >= MIN_SELFTEST_KB_ID
+
+
+def create_run_workdir(base: Optional[Path], run_id: str) -> Path:
+    """Create this run's private workdir under ``base`` (system temp default)."""
+    parent = Path(base) if base is not None else Path(tempfile.gettempdir())
+    parent.mkdir(parents=True, exist_ok=True)
+    workdir = (parent / f"grove-selftest-{run_id}").resolve()
+    workdir.mkdir(parents=True, exist_ok=False)
+    return workdir
+
+
+def isolate_app_paths(workdir: Path) -> Path:
+    """Point the app's data paths at this run's temporary workdir.
+
+    ``flowsettings`` normally fixes ``KH_*`` under the repository's
+    ``ktem_app_data``. The self-test must never write there, so the attributes
+    are overridden in-process before any ``ktem`` module reads them. ``HF_HOME``
+    / ``HF_HUB_CACHE`` are left untouched so the read-only model snapshots in
+    ``ktem_app_data`` stay usable.
+    """
+    from theflow.settings import settings as flowsettings
+
+    workdir = Path(workdir)
+    db_path = workdir / "index.sqlite"
+    app_data = workdir / "app_data"
+    user_data = workdir / "user_data"
+    dirs = {
+        "app_data": app_data,
+        "user_data": user_data,
+        "files": workdir / "files",
+        "tmp": workdir / "tmp",
+        "markdown": workdir / "markdown",
+        "chunks": workdir / "chunks",
+        "zip_out": workdir / "zip_out",
+        "zip_in": workdir / "zip_in",
+    }
+    for directory in dirs.values():
+        directory.mkdir(parents=True, exist_ok=True)
+    path_overrides = {
+        "KH_APP_DATA_DIR": app_data,
+        "KH_USER_DATA_DIR": user_data,
+        "KH_DATABASE": f"sqlite:///{db_path}",
+        "KH_FILESTORAGE_PATH": str(dirs["files"]),
+        "KH_MARKDOWN_OUTPUT_DIR": dirs["markdown"],
+        "KH_CHUNKS_OUTPUT_DIR": dirs["chunks"],
+        "KH_ZIP_OUTPUT_DIR": dirs["zip_out"],
+        "KH_ZIP_INPUT_DIR": dirs["zip_in"],
+        "KH_DOCSTORE": {
+            **dict(getattr(flowsettings, "KH_DOCSTORE", {})),
+            "path": str(user_data / "docstore"),
+        },
+        "KH_VECTORSTORE": {
+            **dict(getattr(flowsettings, "KH_VECTORSTORE", {})),
+            "path": str(user_data / "vectorstore"),
+        },
+    }
+    for name, value in path_overrides.items():
+        setattr(flowsettings, name, value)
+    return db_path
+
+
+def init_index_database(db_path: Path) -> None:
+    """Create the temp index schema and seed the kb-id sentinel row.
+
+    The ``ktem__index`` shape matches ``ktem.index.models.Index``. The sentinel
+    at id 9000 makes SQLite assign new ids from 9001 upward, so the run's
+    ``kh_index_{id}`` collections and graphs cannot collide with an existing
+    deployment's ids.
+    """
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(db_path))
+    try:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS ktem__index ("
+            "id INTEGER NOT NULL, "
+            "name VARCHAR NOT NULL, "
+            "index_type VARCHAR NOT NULL, "
+            "config JSON, "
+            "PRIMARY KEY (id), "
+            "UNIQUE (name))"
+        )
+        connection.execute(
+            "DELETE FROM ktem__index WHERE id = ? OR name = ?",
+            (SENTINEL_KB_ID, SENTINEL_KB_NAME),
+        )
+        connection.execute(
+            "INSERT INTO ktem__index (id, name, index_type, config) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                SENTINEL_KB_ID,
+                SENTINEL_KB_NAME,
+                "ktem.index.file.semantica.SemanticaFileIndex",
+                json.dumps(
+                    {"grove_description": "id sentinel for the self-test temp DB"},
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def sentinel_row_present(db_path: Path) -> bool:
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        return False
+    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = connection.execute(
+            "SELECT 1 FROM ktem__index WHERE id = ? AND name = ?",
+            (SENTINEL_KB_ID, SENTINEL_KB_NAME),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        connection.close()
+    return row is not None
+
+
+def remove_sentinel_row(db_path: Path) -> None:
+    """Remove the id sentinel before the temporary database is deleted."""
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        return
+    connection = sqlite3.connect(str(db_path))
+    try:
+        connection.execute(
+            "DELETE FROM ktem__index WHERE id = ? AND name = ?",
+            (SENTINEL_KB_ID, SENTINEL_KB_NAME),
+        )
+        connection.commit()
+    except sqlite3.Error:
+        pass
+    finally:
+        connection.close()
+
+
+def is_loopback_target(value: str) -> bool:
+    """Whether a URL or host points at this machine."""
+    text = (value or "").strip()
+    if not text:
+        return False
+    if "://" not in text:
+        text = f"//{text}"
+    host = urllib.parse.urlsplit(text).hostname or ""
+    return host == "localhost" or host == "::1" or host.startswith("127.")
+
+
+def shared_backend_targets(settings) -> list[str]:
+    """Non-loopback storage endpoints this run is about to touch."""
+    targets: list[str] = []
+    if settings.qdrant_url and not is_loopback_target(settings.qdrant_url):
+        targets.append(f"qdrant={settings.qdrant_url}")
+    if settings.graph_host and not is_loopback_target(settings.graph_host):
+        targets.append(f"graph={settings.graph_host}:{settings.graph_port}")
+    if (
+        settings.file_store == "s3"
+        and settings.s3_endpoint
+        and not is_loopback_target(settings.s3_endpoint)
+    ):
+        targets.append(f"s3={settings.s3_endpoint}/{settings.s3_bucket}")
+    return targets
+
+
+def print_isolation_notice(settings, index_db: Path, s3_prefix: str) -> None:
+    """Print what this run touches and why it is isolated from the deployment."""
+    if settings.file_store == "s3":
+        store_note = f"s3 prefix={s3_prefix} (override of GROVE_S3_PREFIX)"
+    else:
+        store_note = f"local files under {Path(index_db).parent / 'files'}"
+    print(
+        f"[info] isolation: temp index DB={index_db}; "
+        f"kb ids >= {MIN_SELFTEST_KB_ID} (sentinel id {SENTINEL_KB_ID}); "
+        f"{store_note}; embedding="
+        f"{settings.embedding_provider}:{settings.embedding_model or 'default'}",
+        flush=True,
+    )
+    print(
+        f"[info] backends: qdrant={settings.qdrant_url} "
+        f"graph={settings.graph_host}:{settings.graph_port}"
+        + (
+            f" s3={settings.s3_endpoint}/{settings.s3_bucket}"
+            if settings.file_store == "s3"
+            else ""
+        ),
+        flush=True,
+    )
+    targets = shared_backend_targets(settings)
+    if targets:
+        print(
+            "[warn] running against external/shared backends "
+            "(isolated by temp DB + id≥9001 + own S3 prefix): " + ", ".join(targets),
+            flush=True,
+        )
+
+
 # --- environment ----------------------------------------------------------
 
 
@@ -259,24 +498,31 @@ def ephemeral_token() -> str:
     return f"grove_selftest_{secrets.token_hex(24)}"
 
 
-def session_env(token: str, port: int) -> dict[str, str]:
+def session_env(token: str, port: int, *, workdir: Path, run_id: str) -> dict[str, str]:
     """Deployment settings for this run, applied to the current process.
 
     Everything the service reads is set here so the run is self-contained. The
     storage endpoints, the deployment vector backend (``GROVE_VECTOR_BACKEND``)
     and the embedding/rerank configuration are inherited from the environment,
     because they describe which test instance and embedding model this machine
-    runs against; everything else is generated per run.
+    runs against. Per-run isolation is always generated here: the index DB is
+    the run's temporary sqlite file, and in S3 mode the object prefix is
+    ``selftest/<run-id>/`` (never the deployment's ``GROVE_S3_PREFIX``); the
+    remaining ``GROVE_S3_*`` settings are inherited untouched.
 
     The bootstrap token is deliberately *unscoped* (``GROVE_KB_IDS`` empty):
     ``POST /kbs`` and ``/auth/tokens*`` require an unscoped admin, and a scoped
     reader token is issued below to prove the 404-before-403 ordering.
     """
+    file_store = (os.environ.get("GROVE_FILE_STORE") or "local").strip().lower()
     env = {
         "GROVE_API_KEY": token,
         "GROVE_KB_IDS": "",
         "GROVE_API_HOST": "127.0.0.1",
         "GROVE_API_PORT": str(port),
+        "GROVE_INDEX_DB": str(Path(workdir) / "index.sqlite"),
+        "GROVE_FILE_STORE": file_store,
+        "GROVE_FILE_TMP_DIR": str(Path(workdir) / "tmp"),
         "GROVE_VECTOR_BACKEND": os.environ.get("GROVE_VECTOR_BACKEND") or "qdrant",
         "KH_SEMANTICA_QDRANT_URL": os.environ.get(
             "KH_SEMANTICA_QDRANT_URL", "http://127.0.0.1:6333"
@@ -294,6 +540,10 @@ def session_env(token: str, port: int) -> dict[str, str]:
         "GROVE_KB_WORKER_POLL_SECONDS": str(WORKER_POLL_SECONDS),
         "GROVE_VALIDATE_RESPONSES": "true",
     }
+    if file_store == "s3":
+        # Never let a run inherit the deployment's shared prefix (``grove/``):
+        # teardown deletes the prefix, which once erased production originals.
+        env["GROVE_S3_PREFIX"] = selftest_s3_prefix(run_id)
     # The embedding configuration must survive into this process: indexing and
     # retrieval both build the embedder from it, and dropping it silently fell
     # back to the local model -- which then failed to load and turned every
@@ -434,6 +684,33 @@ def cleanup(kb_id: str) -> None:
     except Exception as exc:  # noqa: BLE001 - cleanup must not mask the result
         print(f"[info] upload cleanup skipped for {kb_id}: {exc}", flush=True)
     wipe_index_tables(kb_id)
+
+
+def cleanup_s3_prefix(checks: Checker, prefix: str, store: Any = None) -> None:
+    """Delete this run's S3 prefix and assert nothing remains under it."""
+    if not prefix.startswith(f"{SELFTEST_S3_PREFIX_ROOT}/"):
+        checks.check("S3 cleanup refuses to touch a non-selftest prefix", False, prefix)
+        return
+    if store is None:
+        from importlib import import_module
+
+        try:
+            store = import_module("ktem.file_store").get_file_store()
+        except Exception as exc:  # noqa: BLE001 - reported as a failed check
+            checks.check("S3 cleanup can open the file store", False, str(exc))
+            return
+    try:
+        deleted = store.delete_prefix(prefix)
+        residual = store.list_keys(prefix)
+    except Exception as exc:  # noqa: BLE001 - reported as a failed check
+        checks.check("S3 selftest prefix cleanup succeeded", False, str(exc))
+        return
+    checks.check(
+        "S3 selftest prefix is empty after cleanup",
+        not residual,
+        f"prefix={prefix} deleted={deleted} residual={len(residual)}"
+        + (f" keys={residual[:5]}" if residual else ""),
+    )
 
 
 def _kb_row_exists(kb_id: str) -> bool:
@@ -801,6 +1078,11 @@ def create_kb(
         raise SystemExit(f"{label} failed: {status} {body!r}")
     kb_id = str(body["kb_id"])
     created_kb_ids.append(kb_id)
+    checks.check(
+        f"{label}: kb_id is in the isolated range (>= {MIN_SELFTEST_KB_ID})",
+        is_selftest_kb_id(kb_id),
+        f"kb_id={kb_id}",
+    )
     check_schema(checks, label, "KbDescriptor", body)
     checks.equal(
         f"{label}: Location points at the new kb",
@@ -2460,6 +2742,15 @@ def main(argv: list[str] | None = None) -> int:
         default=5,
         help="how many sample documents to index (default: 5, the whole corpus)",
     )
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        default=None,
+        help=(
+            "parent directory for this run's temporary workdir "
+            "(default: the system temp directory)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     status_path: Path = args.status_file
@@ -2469,34 +2760,58 @@ def main(argv: list[str] | None = None) -> int:
     if not token.startswith("grove_selftest_"):
         print("[info] using GROVE_API_KEY from the environment", flush=True)
     port = free_port()
-    session_env(token, port)
+    run_id = secrets.token_hex(6)
+    workdir = create_run_workdir(args.workdir, run_id)
+    session_env(token, port, workdir=workdir, run_id=run_id)
+    db_path = isolate_app_paths(workdir)
+    init_index_database(db_path)
+    file_store_mode = (os.environ.get("GROVE_FILE_STORE") or "local").lower()
+    s3_prefix = selftest_s3_prefix(run_id) if file_store_mode == "s3" else ""
 
-    from importlib import import_module
-
-    settings = import_module("ktem.api").GroveApiSettings.from_env()
-    try:
-        settings.validate_for_serve()
-    except Exception as exc:  # noqa: BLE001 - reported as the run's outcome
-        checks.check("deployment settings are usable", False, str(exc))
-        _write_status(status_path, checks)
-        return 1
-    checks.check(
-        "deployment settings leave the bootstrap token unscoped",
-        not settings.kb_scope,
-        f"GROVE_KB_IDS={list(settings.kb_scope)}",
-    )
-
-    print(
-        f"[info] self-test knowledge bases created through POST /kbs: "
-        f"{DOC_KB_NAME!r} / {EMPTY_KB_NAME!r}",
-        flush=True,
-    )
     created_kb_ids: list[str] = []
     server = None
+    server_thread = None
     client: Optional[ApiClient] = None
+    shared_backends: list[str] = []
     exit_code = 1
     started = time.perf_counter()
     try:
+        from importlib import import_module
+
+        settings = import_module("ktem.api").GroveApiSettings.from_env()
+        print_isolation_notice(settings, db_path, s3_prefix)
+        shared_backends = shared_backend_targets(settings)
+        checks.check(
+            "index database is run-scoped and seeded with the id sentinel",
+            str(Path(os.environ.get("GROVE_INDEX_DB", "")).resolve())
+            == str(db_path.resolve())
+            and sentinel_row_present(db_path),
+            f"{db_path} sentinel_id={SENTINEL_KB_ID}",
+        )
+        checks.check(
+            "index database is not under ktem_app_data",
+            not str(db_path.resolve()).startswith(
+                str((REPO_ROOT / "ktem_app_data").resolve()) + os.sep
+            ),
+            str(db_path),
+        )
+        try:
+            settings.validate_for_serve()
+        except Exception as exc:  # noqa: BLE001 - reported as the run's outcome
+            checks.check("deployment settings are usable", False, str(exc))
+            _write_status(status_path, checks)
+            return 1
+        checks.check(
+            "deployment settings leave the bootstrap token unscoped",
+            not settings.kb_scope,
+            f"GROVE_KB_IDS={list(settings.kb_scope)}",
+        )
+
+        print(
+            f"[info] self-test knowledge bases created through POST /kbs: "
+            f"{DOC_KB_NAME!r} / {EMPTY_KB_NAME!r}",
+            flush=True,
+        )
         leftovers = purge_reserved_kbs()
         if leftovers:
             print(
@@ -2505,7 +2820,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         purge_selftest_tokens()
         files = corpus_files(args.docs)
-        _thread, server, port = start_server(settings)
+        server_thread, server, port = start_server(settings)
         client = ApiClient(f"http://{settings.api_host}:{port}", token)
         run_checks(checks, client, settings, created_kb_ids, files)
         exit_code = 0 if not checks.failures else 1
@@ -2527,19 +2842,51 @@ def main(argv: list[str] | None = None) -> int:
                     )
         if server is not None:
             server.should_exit = True
+        if server_thread is not None:
+            server_thread.join(timeout=10)
         if not args.keep:
             for kb_id in created_kb_ids:
                 if _kb_row_exists(kb_id):
                     cleanup(kb_id)
+            if created_kb_ids:
+                checks.check(
+                    "all created kb ids are in the isolated range "
+                    f"(>= {MIN_SELFTEST_KB_ID})",
+                    all(is_selftest_kb_id(kb_id) for kb_id in created_kb_ids),
+                    f"created={created_kb_ids}",
+                )
             purge_reserved_kbs()
             purge_selftest_tokens()
+            if s3_prefix and server is not None:
+                cleanup_s3_prefix(checks, s3_prefix)
+            remove_sentinel_row(db_path)
+            try:
+                db_path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(
+                    f"[warn] cannot remove temporary index DB {db_path}: {exc}",
+                    flush=True,
+                )
+            shutil.rmtree(workdir, ignore_errors=True)
         else:
-            print("[info] --keep: the temporary knowledge bases were left in place")
+            print(
+                "[info] --keep: left knowledge bases and workdir in place at "
+                f"{workdir}",
+                flush=True,
+            )
 
     elapsed = time.perf_counter() - started
     summary = checks.summary()
     summary["elapsed_seconds"] = round(elapsed, 1)
     summary["created_kb_ids"] = created_kb_ids
+    summary["isolation"] = {
+        "run_id": run_id,
+        "workdir": str(workdir),
+        "index_db": str(db_path),
+        "min_kb_id": MIN_SELFTEST_KB_ID,
+        "s3_prefix": s3_prefix,
+        "shared_backends": shared_backends,
+    }
     _write_status(status_path, checks, extra=summary)
 
     failures = checks.failures
