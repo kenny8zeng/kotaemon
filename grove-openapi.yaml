@@ -2925,8 +2925,10 @@ components:
         chunk_count:
           type: integer
           description: |
-            Number of chunks currently retrievable from this document. 0 until
-            `status` is `ready` (and 0 for a `failed` file).
+            Number of chunks currently retrievable from this document, counted
+            once per chunk (the same count as the document's retrievable
+            vector points). 0 until `status` is `ready` (and 0 for a `failed`
+            file).
           minimum: 0
           examples: [42]
         created_at:

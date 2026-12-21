@@ -28,7 +28,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from .config import GroveApiSettings, GroveConfigError
 from .errors import GroveError, error_response, new_request_id
-from .index_store import backfill_all_files
+from .index_store import backfill_all_files, recompute_ready_chunk_counts
 from .schema import FieldProblem, validate_payload
 from .service import (
     ASYNC_RETRY_AFTER,
@@ -91,6 +91,33 @@ def _error_from(exc: GroveError, request_id: str) -> JSONResponse:
     return error_response(exc, request_id)
 
 
+def _prepare_file_rows() -> None:
+    """Bring ``grove__files`` up to date before the app starts serving.
+
+    Two idempotent passes: backfill the rows of documents indexed before the
+    table existed, then re-measure ``chunk_count`` on every ``ready`` row (the
+    ledger count used to count each chunk's document and vector row). A failure
+    is logged and left to the next startup -- it must not stop the service.
+    """
+    try:
+        backfilled = backfill_all_files()
+        if backfilled:
+            logger.info(
+                "backfilled %d legacy document row(s) into grove__files",
+                backfilled,
+            )
+    except Exception as exc:  # noqa: BLE001 - first query retries backfill
+        logger.warning("cannot backfill grove__files at startup: %s", exc)
+    try:
+        recounted = recompute_ready_chunk_counts()
+        if recounted:
+            logger.info(
+                "recomputed chunk_count for %d ready document row(s)", recounted
+            )
+    except Exception as exc:  # noqa: BLE001 - a stale count must not block startup
+        logger.warning("cannot recompute chunk_count at startup: %s", exc)
+
+
 def _invalid_request(problems: list, label: str) -> GroveError:
     """The contract's 400, with the first problem and the full list in details."""
     first = problems[0]
@@ -132,15 +159,7 @@ def create_app(
         drive the queue synchronously call ``service.worker.run_once()`` with an
         injected runner instead.
         """
-        try:
-            backfilled = backfill_all_files()
-            if backfilled:
-                logger.info(
-                    "backfilled %d legacy document row(s) into grove__files",
-                    backfilled,
-                )
-        except Exception as exc:  # noqa: BLE001 - first query retries backfill
-            logger.warning("cannot backfill grove__files at startup: %s", exc)
+        _prepare_file_rows()
         worker = getattr(service, "worker", None)
         if settings.kb_worker_enabled and worker is not None:
             worker.start()

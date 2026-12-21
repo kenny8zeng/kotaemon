@@ -240,7 +240,9 @@ Bearer token 鉴权（除 `GET /health`、`GET /openapi.json`、`GET /docs` 外�
 `created_at`, `updated_at`, `indexed_at`），`doc_count` 改为该表的 `COUNT(*)`（全状态计入）。
 既有库里由 UI 或 `scripts/grove_seed_demo.py` 索引的文档没有 `grove__files` 行：API 启动时以及
 首次查询某 kb 文件/描述时会从 `index__{kb}__source` 回填缺失行（`file_id`/`file_name`/`size` 取自
-source，`status=ready`，`chunk_count` 取 `index__{kb}__index` 的去重 target_id 数），按 `file_id`
+source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index__{kb}__index` 中
+`relation_type='vector'` 的去重 target_id 数，无向量行时回退 `relation_type='document'`；每个 chunk
+同时有 document 与 vector 两条账，不能两者合计），按 `file_id`
 去重，重复触发不会重复插入；`grove_seed_demo.py` 无需改动。
 
 ### 状态与版本的真实来源

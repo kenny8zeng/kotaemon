@@ -286,7 +286,9 @@ ready / rebuilding / degraded → migration_pending → rebuilding → ready
 - **实现补充（Stage 3）**：`grove__files` 在首次上传或首次读时按需建表；`doc_count` 已切到它的
   `COUNT(*)`。既有文档（例如 kb2 的 5 篇演示文档、UI 导入）在 API 启动和首次查询某 kb 时从
   `index__{kb}__source` 回填缺失行（`file_id`/`file_name`/`size` 取 source，`status=ready`，
-  `chunk_count` 取 `index__{kb}__index` 中去重 `target_id` 数），按 `file_id` 去重、不重复插入；
+  `chunk_count` 取该文件的可检索块数：`index__{kb}__index` 里 `relation_type='vector'` 的去重
+  `target_id` 数，没有向量行时回退 `relation_type='document'`；每个 chunk 有一条 document 行和
+  一条 vector 行，不能两者合计），按 `file_id` 去重、不重复插入；
   `scripts/grove_seed_demo.py` 保持原样，不写 `grove__files`。上传原文暂存在
   `<filestorage>/index_{kb_id}/uploads/{file_id}/{file_name}`，由 worker/删除清理；真实索引器复用
   `SemanticaFileIndex`/`FileIndex` 与既有 pipeline，runner 可注入便于单测。

@@ -79,6 +79,7 @@ __all__ = [
     "purge_file_source_rows",
     "ensure_files_backfilled",
     "backfill_all_files",
+    "recompute_ready_chunk_counts",
     "claim_pending_file",
     "finish_file_indexing",
     "fail_file_indexing",
@@ -664,16 +665,29 @@ def _source_timestamp(raw: Any) -> str | None:
 
 
 def _file_chunk_count(connection: sqlite3.Connection, kb_id: str, file_id: str) -> int:
+    """Number of chunks one file contributes to the kb, counted once each.
+
+    Every chunk writes two ledger rows in ``index__{kb}__index`` -- a
+    ``document`` row targeting its docstore id and a ``vector`` row targeting
+    the vector id the search returns -- so counting both relations counts each
+    chunk twice. The vector rows are the retrievable points and therefore the
+    count; a chunk that never reached the vector store is still counted through
+    its ``document`` row instead.
+    """
     table = f"index__{kb_id}__index"
     if not _table_exists(connection, table):
         return 0
-    row = connection.execute(
-        f"SELECT COUNT(DISTINCT target_id) FROM {table} "  # noqa: S608
-        "WHERE source_id = ? AND target_id IS NOT NULL "
-        "AND relation_type IN ('vector', 'document')",
-        (file_id,),
-    ).fetchone()
-    return int(row[0] or 0) if row else 0
+    for relation in ("vector", "document"):
+        row = connection.execute(
+            f"SELECT COUNT(DISTINCT target_id) FROM {table} "  # noqa: S608
+            "WHERE source_id = ? AND target_id IS NOT NULL "
+            "AND relation_type = ?",
+            (file_id, relation),
+        ).fetchone()
+        count = int(row[0] or 0) if row else 0
+        if count:
+            return count
+    return 0
 
 
 def _files_backfill_needed(kb_id: str) -> bool:
@@ -763,6 +777,41 @@ def backfill_all_files() -> int:
             if kb_id.isalnum():
                 total += _backfill_kb(connection, kb_id)
         return total
+
+
+def recompute_ready_chunk_counts() -> int:
+    """Re-measure ``chunk_count`` of every ``ready`` row from its ledger.
+
+    Called at API startup: rows written while :func:`_file_chunk_count` counted
+    both ledger relations hold the doubled value. Only ``chunk_count`` is
+    written, and only when it differs, so the pass is idempotent and leaves
+    ``status``, ``status_reason`` and the timestamps alone. Returns how many
+    rows changed.
+    """
+    path = index_db_path()
+    if not path.is_file():
+        return 0
+    with _write_transaction() as connection:
+        if not _table_exists(connection, "grove__files"):
+            return 0
+        rows = connection.execute(
+            "SELECT file_id, kb_id, chunk_count FROM grove__files "
+            "WHERE status = 'ready'"
+        ).fetchall()
+        updated = 0
+        for file_id, raw_kb_id, recorded in rows:
+            kb_id = str(raw_kb_id)
+            if not kb_id.isalnum():
+                continue
+            measured = _file_chunk_count(connection, kb_id, str(file_id))
+            if measured == int(recorded or 0):
+                continue
+            connection.execute(
+                "UPDATE grove__files SET chunk_count = ? WHERE file_id = ?",
+                (measured, str(file_id)),
+            )
+            updated += 1
+        return updated
 
 
 def create_file_record(

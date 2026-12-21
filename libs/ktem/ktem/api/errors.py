@@ -73,12 +73,18 @@ def new_request_id() -> str:
     return f"req_{uuid.uuid4().hex[:16]}"
 
 
-@dataclass(frozen=True)
+@dataclass
 class GroveError(Exception):
     """A failure that maps onto one error code of the contract.
 
     Raised from the data layer and turned into a response in one place
     (:func:`error_response`), so a handler never assembles an envelope by hand.
+
+    Deliberately *not* ``frozen=True``: from Python 3.11 on, ``contextlib``
+    assigns ``exc.__traceback__`` when an exception leaves a ``with`` block, and
+    a frozen dataclass refuses the assignment -- which would turn every error
+    raised inside :func:`index_store._write_transaction` into a
+    ``FrozenInstanceError`` (a 500 where the contract promises e.g. a 409).
     """
 
     code: str

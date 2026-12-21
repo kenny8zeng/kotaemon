@@ -371,6 +371,39 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _source_ledger_name(session: Any, source_cls: Any, file_record: FileRecord) -> str:
+    """A ``Source.name`` no other row of this kb already holds.
+
+    The source table's ``name`` is UNIQUE, while the contract treats a repeated
+    upload of the same filename (or the same bytes) as its own file. The first
+    upload keeps the plain filename -- what the console lists and citations
+    show -- and a later one gets the api ``file_id`` appended so the row stays
+    traceable to the upload that owns it. The contract's ``file_name`` is
+    unaffected: it lives in ``grove__files`` and in the chunk metadata.
+    """
+    file_name = str(file_record.file_name)
+    file_id = str(file_record.file_id)
+
+    def taken(candidate: str) -> bool:
+        return (
+            session.query(source_cls.id).filter(source_cls.name == candidate).first()
+            is not None
+        )
+
+    for candidate in (file_name, f"{file_name} ({file_id[:8]})"):
+        if not taken(candidate):
+            return candidate
+    # A row already holds both forms (a UI upload of a file literally named
+    # like the variant). The full file_id is unique, so only a second copy of
+    # the same upload can still collide and a counter resolves that.
+    candidate = f"{file_name} ({file_id})"
+    counter = 1
+    while taken(candidate):
+        counter += 1
+        candidate = f"{file_name} ({file_id}-{counter})"
+    return candidate
+
+
 class KbTaskRunner:
     """The real work behind provisioning, teardown and file indexing.
 
@@ -408,7 +441,8 @@ class KbTaskRunner:
     def _build_index(self, row: IndexRow):
         """Build the kb's index object from DB config, independent of the UI."""
         kb_id = str(row.kb_id)
-        index_id: int | str = int(kb_id) if kb_id.isdigit() else kb_id
+        # ktem__index.id is an integer primary key, so the index id is that int.
+        index_id = int(kb_id)
         if row.is_semantica:
             from ktem.index.file.semantica import SemanticaFileIndex as index_cls
         else:
@@ -417,6 +451,11 @@ class KbTaskRunner:
         index.on_start()
         return index
 
+    def _indexing_pipeline(self, row: IndexRow):
+        """The kb's indexing pipeline; the API has no numeric UI user."""
+        index = self._build_index(row)
+        return index, index.get_indexing_pipeline({}, None)
+
     def _store_uploaded_source(
         self, pipeline: Any, file_record: FileRecord, path: Path
     ) -> None:
@@ -424,7 +463,9 @@ class KbTaskRunner:
 
         ``IndexPipeline.stream`` would allocate its own uuid and dedupe by
         filename; the API's file_id is the identity returned at upload and used
-        by ``file_ids`` filters, so the row is created explicitly with it.
+        by ``file_ids`` filters, so the row is created explicitly with it and
+        the contract's "same filename is a new file" rule is honoured by giving
+        a repeated upload its own ledger name.
         """
         from ktem.db.models import engine
         from sqlalchemy.orm import Session
@@ -433,14 +474,14 @@ class KbTaskRunner:
         fs_dir = Path(str(pipeline.FSPath))
         fs_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, fs_dir / file_hash)
-        source = pipeline.Source(
-            id=file_record.file_id,
-            name=file_record.file_name,
-            path=file_hash,
-            size=file_record.size_bytes or path.stat().st_size,
-            user="",
-        )
         with Session(engine) as session:
+            source = pipeline.Source(
+                id=file_record.file_id,
+                name=_source_ledger_name(session, pipeline.Source, file_record),
+                path=file_hash,
+                size=file_record.size_bytes or path.stat().st_size,
+                user="",
+            )
             session.add(source)
             session.commit()
 
@@ -448,8 +489,7 @@ class KbTaskRunner:
         """Clean source/index rows, docstore and vector/graph legs for a file."""
         if not _has_index_artifacts(row, file_record.file_id):
             return
-        index = self._build_index(row)
-        doc_pipeline = index.get_indexing_pipeline({}, "")
+        _, doc_pipeline = self._indexing_pipeline(row)
         per_file = doc_pipeline.route(Path(file_record.file_name or "file.txt"))
         per_file.delete_file(file_record.file_id)
 
@@ -463,7 +503,7 @@ class KbTaskRunner:
                 f"uploaded file for {file_record.file_id} is missing at {path}",
             )
         index = self._build_index(row)
-        doc_pipeline = index.get_indexing_pipeline({}, "")
+        doc_pipeline = index.get_indexing_pipeline({}, None)
         if _has_index_artifacts(row, file_record.file_id):
             # An interrupted earlier run may have written partial legs; clean
             # them before indexing again.

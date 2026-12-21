@@ -981,6 +981,22 @@ def test_unknown_error_code_cannot_be_constructed():
         GroveError("teapot", "not a contract code")
 
 
+def test_grove_error_survives_leaving_a_write_transaction(kb_store_db):
+    """Regression: from Python 3.11 ``contextlib`` assigns ``exc.__traceback__``
+    when an exception leaves a ``with`` block. A frozen ``GroveError`` refused
+    that assignment, so every conflict raised inside ``_write_transaction``
+    surfaced as a ``FrozenInstanceError`` (a 500 instead of the contract's 409)."""
+    from ktem.api.index_store import _write_transaction
+
+    error = GroveError("conflict", "a knowledge base with this name already exists")
+
+    with pytest.raises(GroveError) as excinfo, _write_transaction():
+        raise error
+
+    assert excinfo.value is error
+    assert error.__traceback__ is not None
+
+
 def test_validator_rejects_unknown_and_missing_fields():
     problems = validate_payload(
         "KbSummary",
@@ -3367,6 +3383,124 @@ def test_delete_file_is_synchronous_204_and_repeat_is_404(file_env, kb_store_db)
     assert ("2", second["file_id"]) in runner.deleted_files
 
 
+def test_reuploading_the_same_filename_creates_a_second_file(file_env, kb_store_db):
+    """Re-uploading the same filename/bytes is a new, independent file."""
+    _insert_kb_row(kb_store_db, "2")
+    client, service, runner, _ = file_env()
+    runner.index_result = 5
+
+    accepted = [
+        client.post("/kbs/2/files", headers=_auth(), files=_upload_files())
+        for _ in range(2)
+    ]
+    assert [response.status_code for response in accepted] == [202, 202]
+    first_id, second_id = (response.json()["file_id"] for response in accepted)
+    assert first_id != second_id
+    assert [response.json()["file_name"] for response in accepted] == [
+        "示例文档.md",
+        "示例文档.md",
+    ]
+
+    assert service.worker.run_once() == 2
+    rows = _grove_file_rows(kb_store_db)
+    assert {row[0] for row in rows} == {first_id, second_id}
+    assert {(row[2], row[5], row[7]) for row in rows} == {("示例文档.md", "ready", 5)}
+
+    listed = client.get("/kbs/2/files", headers=_auth()).json()
+    assert {item["file_id"] for item in listed["items"]} == {first_id, second_id}
+    assert [item["status"] for item in listed["items"]] == ["ready", "ready"]
+    assert client.get("/kbs/2", headers=_auth()).json()["doc_count"] == 2
+
+    # Deleting one leaves the other upload untouched.
+    assert client.delete(f"/kbs/2/files/{first_id}", headers=_auth()).status_code == 204
+    remaining = client.get("/kbs/2/files", headers=_auth()).json()
+    assert [item["file_id"] for item in remaining["items"]] == [second_id]
+    assert remaining["items"][0]["status"] == "ready"
+    assert client.get(f"/kbs/2/files/{first_id}", headers=_auth()).status_code == 404
+    assert client.get("/kbs/2", headers=_auth()).json()["doc_count"] == 1
+
+
+def _kb_source_table(db_path: Path, kb_id: str = "2"):
+    """A ktem-DB engine holding one kb's ``index__{kb}__source`` table."""
+    from sqlalchemy import JSON, Column, DateTime, Integer, String, create_engine
+    from sqlalchemy.orm import declarative_base
+
+    base = declarative_base()
+    source = type(
+        "Source",
+        (base,),
+        {
+            "__tablename__": f"index__{kb_id}__source",
+            "id": Column(String, primary_key=True),
+            "name": Column(String, unique=True),
+            "path": Column(String),
+            "size": Column(Integer, default=0),
+            "date_created": Column(DateTime(timezone=True)),
+            "user": Column(String, default=""),
+            "note": Column(JSON, default={}),
+        },
+    )
+    engine = create_engine(f"sqlite:///{db_path}")
+    base.metadata.create_all(engine)
+    return engine, source
+
+
+def test_store_uploaded_source_keeps_the_filename_and_unique_ledger_name(
+    kb_store_db, tmp_path, monkeypatch
+):
+    """``Source.name`` is UNIQUE: the first upload keeps the plain filename, a
+    repeated one gets the api file_id appended so both rows can coexist."""
+    from types import SimpleNamespace
+
+    from ktem.api.index_store import FileRecord
+    from sqlalchemy.orm import Session
+
+    engine, source = _kb_source_table(kb_store_db)
+    monkeypatch.setattr("ktem.db.models.engine", engine)
+    pipeline = SimpleNamespace(Source=source, FSPath=tmp_path / "files" / "index_2")
+    upload = tmp_path / "uploads" / "policy.md"
+    upload.parent.mkdir(parents=True)
+    upload.write_bytes(b"# return policy\n")
+
+    def record(file_id: str) -> FileRecord:
+        return FileRecord(
+            file_id=file_id,
+            kb_id="2",
+            file_name="policy.md",
+            content_type="text/markdown",
+            size_bytes=len(b"# return policy\n"),
+            status="indexing",
+            status_reason=None,
+            chunk_count=0,
+            created_at="2026-12-21T10:00:00+08:00",
+            updated_at="2026-12-21T10:00:00+08:00",
+            indexed_at=None,
+        )
+
+    runner = KbTaskRunner(GroveApiSettings(api_key=API_KEY, vector_backend="faiss"))
+    runner._store_uploaded_source(pipeline, record("11111111-aaaa"), upload)
+    runner._store_uploaded_source(pipeline, record("22222222-bbbb"), upload)
+
+    with Session(engine) as session:
+        names = dict(session.query(source.id, source.name).all())
+    assert names == {
+        "11111111-aaaa": "policy.md",
+        "22222222-bbbb": "policy.md (22222222)",
+    }
+
+    # A row already holding the short variant pushes the next upload to the
+    # full file_id, which still cannot collide.
+    with Session(engine) as session:
+        session.add(
+            source(id="99999999-zzzz", name="policy.md (33333333)", path="h", size=1)
+        )
+        session.commit()
+    runner._store_uploaded_source(pipeline, record("33333333-cccc"), upload)
+    with Session(engine) as session:
+        names = dict(session.query(source.id, source.name).all())
+    assert names["33333333-cccc"] == "policy.md (33333333-cccc)"
+
+
 def test_backfill_grove_files_from_sources_is_idempotent(file_env, kb_store_db):
     _insert_kb_row(kb_store_db, "2")
     connection = sqlite3.connect(kb_store_db)
@@ -3433,6 +3567,130 @@ def test_backfill_grove_files_from_sources_is_idempotent(file_env, kb_store_db):
         uploaded.json()["file_id"],
     ]
     assert client.get("/kbs/2/files/legacy-1", headers=_auth()).status_code == 404
+
+
+def test_chunk_count_counts_each_chunk_once(kb_store_db):
+    """A chunk holds one ``document`` row and one ``vector`` row in the ledger;
+    only one of them may be counted."""
+    from ktem.api.index_store import chunk_count_for_file
+
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "CREATE TABLE index__2__index (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "source_id VARCHAR, target_id VARCHAR, relation_type VARCHAR, user VARCHAR)"
+    )
+    connection.executemany(
+        "INSERT INTO index__2__index (source_id, target_id, relation_type) "
+        "VALUES (?, ?, ?)",
+        [
+            ("file-1", "doc-1", "document"),
+            ("file-1", "vec-1", "vector"),
+            ("file-1", "doc-2", "document"),
+            ("file-1", "vec-2", "vector"),
+            ("file-docs-only", "doc-3", "document"),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+    assert chunk_count_for_file("2", "file-1") == 2
+    assert chunk_count_for_file("2", "file-docs-only") == 1
+    assert chunk_count_for_file("2", "unknown-file") == 0
+
+
+def test_recompute_ready_chunk_counts_repairs_doubled_rows_once(kb_store_db):
+    from ktem.api.index_store import create_file_record, recompute_ready_chunk_counts
+
+    _insert_kb_row(kb_store_db, "2")
+    for index in range(4):
+        create_file_record(
+            file_id=f"file-{index}",
+            kb_id="2",
+            file_name=f"文档{index}.md",
+            content_type="text/markdown",
+            size_bytes=10,
+            created_at="2026-12-21T09:00:00+08:00",
+        )
+    connection = sqlite3.connect(kb_store_db)
+    connection.executemany(
+        "UPDATE grove__files SET status = ?, chunk_count = ?, updated_at = ? "
+        "WHERE file_id = ?",
+        [
+            ("ready", 2, "2026-12-21T09:05:00+08:00", "file-0"),
+            ("ready", 6, "2026-12-21T09:05:00+08:00", "file-1"),
+            ("pending", 0, "2026-12-21T09:05:00+08:00", "file-2"),
+            ("failed", 4, "2026-12-21T09:06:00+08:00", "file-3"),
+        ],
+    )
+    connection.execute(
+        "CREATE TABLE index__2__index (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "source_id VARCHAR, target_id VARCHAR, relation_type VARCHAR, user VARCHAR)"
+    )
+    connection.executemany(
+        "INSERT INTO index__2__index (source_id, target_id, relation_type) "
+        "VALUES (?, ?, ?)",
+        [
+            ("file-0", "doc-1", "document"),
+            ("file-0", "vec-1", "vector"),
+            ("file-1", "doc-2", "document"),
+            ("file-1", "vec-2", "vector"),
+            ("file-1", "doc-3", "document"),
+            ("file-1", "vec-3", "vector"),
+            ("file-1", "doc-4", "document"),
+            ("file-1", "vec-4", "vector"),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+    assert recompute_ready_chunk_counts() == 2
+    # Second pass finds nothing to change.
+    assert recompute_ready_chunk_counts() == 0
+
+    rows = {row[0]: row for row in _grove_file_rows(kb_store_db)}
+    assert (rows["file-0"][5], rows["file-0"][7]) == ("ready", 1)
+    assert (rows["file-1"][5], rows["file-1"][7]) == ("ready", 3)
+    # Only chunk_count is written: status and timestamps stay as stored.
+    assert rows["file-0"][9] == "2026-12-21T09:05:00+08:00"
+    assert (rows["file-2"][5], rows["file-2"][7]) == ("pending", 0)
+    assert (rows["file-3"][5], rows["file-3"][7]) == ("failed", 4)
+
+
+def test_api_startup_recomputes_doubled_ready_chunk_counts(file_env, kb_store_db):
+    from ktem.api.index_store import create_file_record
+
+    _insert_kb_row(kb_store_db, "2")
+    created = create_file_record(
+        file_id="legacy-row",
+        kb_id="2",
+        file_name="演示文档.md",
+        content_type="text/markdown",
+        size_bytes=42,
+        created_at="2026-12-21T09:00:00+08:00",
+    )
+    connection = sqlite3.connect(kb_store_db)
+    connection.execute(
+        "UPDATE grove__files SET status = 'ready', chunk_count = 2, "
+        "indexed_at = '2026-12-21T09:00:05+08:00' WHERE file_id = ?",
+        (created.file_id,),
+    )
+    connection.execute(
+        "CREATE TABLE index__2__index (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "source_id VARCHAR, target_id VARCHAR, relation_type VARCHAR, user VARCHAR)"
+    )
+    connection.executemany(
+        "INSERT INTO index__2__index (source_id, target_id, relation_type) "
+        "VALUES (?, ?, ?)",
+        [("legacy-row", "doc-1", "document"), ("legacy-row", "vec-1", "vector")],
+    )
+    connection.commit()
+    connection.close()
+
+    client, _, _, _ = file_env()
+    with client:  # entering the client runs the app's startup passes
+        files = client.get("/kbs/2/files", headers=_auth()).json()
+    assert [item["chunk_count"] for item in files["items"]] == [1]
+    assert [item["status"] for item in files["items"]] == ["ready"]
 
 
 def test_file_worker_recovers_interrupted_indexing(kb_store_db, tmp_path):
