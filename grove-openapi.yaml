@@ -1576,7 +1576,7 @@ paths:
                         quote: null
                         text: null
                     grounded: true
-                    model: "Qwen3.8-27B"
+                    model: "qwen3.8-27b"
                     degraded: false
                     took_ms: 3140
         "400":
@@ -3326,7 +3326,7 @@ components:
           type: [string, "null"]
           description: >-
             Answer model identifier, for auditing and cost attribution.
-          examples: ["Qwen3.8-27B", null]
+          examples: ["qwen3.8-27b", null]
         degraded:
           type: boolean
           description: |
