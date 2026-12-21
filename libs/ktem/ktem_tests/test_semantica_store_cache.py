@@ -80,16 +80,16 @@ def test_evict_vector_store_from_suffixed_name_clears_base_too(monkeypatch):
     assert pipelines._semantica_stores == {}
 
 
-def test_console_on_delete_evicts_store_and_clears_grove_files(
-    tmp_path, monkeypatch
-):
+def test_console_on_delete_evicts_store_and_clears_grove_files(tmp_path, monkeypatch):
     from ktem.index.file import FileIndex
     from ktem.index.file.semantica import index as index_module
     from ktem.index.file.semantica.index import SemanticaFileIndex
 
     db = tmp_path / "sql.db"
     connection = sqlite3.connect(db)
-    connection.execute("CREATE TABLE grove__files (file_id TEXT PRIMARY KEY, kb_id TEXT)")
+    connection.execute(
+        "CREATE TABLE grove__files (file_id TEXT PRIMARY KEY, kb_id TEXT)"
+    )
     connection.execute("INSERT INTO grove__files VALUES ('stale-file', '3')")
     connection.execute("INSERT INTO grove__files VALUES ('other-kb-file', '2')")
     connection.commit()
@@ -101,9 +101,7 @@ def test_console_on_delete_evicts_store_and_clears_grove_files(
     monkeypatch.setattr(
         index_module, "semantica_store_dir", lambda name: str(tmp_path / name)
     )
-    monkeypatch.setattr(
-        index_module, "_delete_collection_graph", lambda name: 0
-    )
+    monkeypatch.setattr(index_module, "_delete_collection_graph", lambda name: 0)
     monkeypatch.setattr(
         index_module, "_evict_vector_store", lambda name: evicted.append(name)
     )
