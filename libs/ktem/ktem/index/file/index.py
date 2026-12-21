@@ -21,6 +21,26 @@ def generate_uuid():
     return str(uuid.uuid4())
 
 
+def _release_kb_originals(kb_id: Any) -> int:
+    """Best-effort removal of this kb's stored originals when they are remote.
+
+    Local mode keeps originals under ``index_{kb_id}``, which the caller
+    removes with ``rmtree``; in s3 mode there is no local copy, so the kb's
+    prefix in the object store is the only place they live. The console delete
+    never runs the API worker's teardown, so it is cleared here as well.
+    """
+    from ktem.file_store import get_file_store
+
+    try:
+        store = get_file_store()
+        if store.mode != "s3":
+            return 0
+        return store.delete_prefix(store.kb_prefix(str(kb_id)))
+    except Exception as exc:  # noqa: BLE001 - cleanup must not block deletes
+        print(f"[FileIndex] original cleanup skipped for kb {kb_id!r}: {exc}")
+        return 0
+
+
 class FileIndex(BaseIndex):
     """
     File index to store and allow retrieval of files
@@ -342,6 +362,7 @@ class FileIndex(BaseIndex):
         self._vs.drop()
         self._docstore.drop()
         shutil.rmtree(self._fs_path)
+        _release_kb_originals(self.id)
 
     def on_start(self):
         """Setup the classes and hooks"""

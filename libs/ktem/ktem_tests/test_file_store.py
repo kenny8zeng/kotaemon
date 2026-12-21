@@ -900,6 +900,77 @@ def test_kb_delete_clears_only_that_kb_prefix(s3_env, tmp_path, monkeypatch):
     ]
 
 
+class _StubTable:
+    def drop(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+class _StubStore:
+    def drop(self) -> None:
+        pass
+
+
+def _stub_file_index(kb_id: int, fs_path: Path) -> Any:
+    """A FileIndex carrying only what ``on_delete`` touches."""
+    from ktem.index.file.index import FileIndex
+
+    index = object.__new__(FileIndex)
+    index.id = kb_id
+    index._resources = {
+        name: SimpleNamespace(__table__=_StubTable())
+        for name in ("Source", "Index", "FileGroup")
+    }
+    index._vs = _StubStore()
+    index._docstore = _StubStore()
+    index._fs_path = fs_path
+    index._setup_resources = lambda: None
+    return index
+
+
+def test_console_delete_index_clears_kb_originals_in_s3_mode(
+    s3_env, tmp_path, monkeypatch
+):
+    from ktem.index.file.index import FileIndex
+
+    s3_env.objects.update(
+        {
+            "grove/6/files/aaa": b"a",
+            "grove/6/uploads/fid/a.md": b"a",
+            "grove/2/files/aaa": b"a",
+        }
+    )
+    fs_path = tmp_path / "files" / "index_6"
+    fs_path.mkdir(parents=True)
+
+    FileIndex.on_delete(_stub_file_index(6, fs_path))
+
+    assert sorted(s3_env.objects) == ["grove/2/files/aaa"]
+    assert not fs_path.exists()
+
+
+def test_console_delete_index_keeps_local_originals_layout(tmp_path, monkeypatch):
+    from ktem.index.file.index import FileIndex
+    from theflow.settings import settings as flowsettings
+
+    files_root = tmp_path / "user_data" / "files"
+    monkeypatch.setattr(flowsettings, "KH_USER_DATA_DIR", str(tmp_path / "user_data"))
+    monkeypatch.setattr(flowsettings, "KH_FILESTORAGE_PATH", str(files_root))
+    monkeypatch.delenv("GROVE_FILE_STORE", raising=False)
+    monkeypatch.delenv("KH_FILESTORAGE_PATH", raising=False)
+    reset_file_store_cache()
+
+    other = files_root / "index_2" / "aaa"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"a")
+    fs_path = files_root / "index_6"
+    fs_path.mkdir(parents=True)
+
+    FileIndex.on_delete(_stub_file_index(6, fs_path))
+
+    assert not fs_path.exists()
+    assert other.read_bytes() == b"a"
+
+
 # --- migration script ------------------------------------------------------
 
 
