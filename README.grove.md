@@ -114,6 +114,39 @@ uv pip install --python .semantica-venv/bin/python \
 未 wired 的值）**启动失败**（`GroveApiSettings.problems()` 明确报缺哪个变量或列出可用值，
 不静默回退默认）。当前公测部署取 `qdrant`。详见 [docs/VECTOR_BACKEND.md](docs/VECTOR_BACKEND.md)。
 
+### 文档原件存储（`GROVE_FILE_STORE`）
+
+上传的**文档原件字节**（API `POST /kbs/{id}/files` 与控制台上传的 canonical 副本）可放 S3：
+
+| `GROVE_FILE_STORE`        | 位置与布局                                                                                                                                                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `local`（默认，向后兼容） | `KH_FILESTORAGE_PATH`：canonical = `index_{kb}/{sha256}`，upload = `index_{kb}/uploads/{file_id}/{file_name}`                                                                                                                 |
+| `s3`                      | `GROVE_S3_ENDPOINT` + `GROVE_S3_BUCKET`：canonical = `{prefix}{kb}/files/{sha256}`，upload = `{prefix}{kb}/uploads/{file_id}/{file_name}`（`prefix` 默认 `grove/`；`file_name` 保留中文、特殊字符按 URL 安全 percent-encode） |
+
+`s3` 时必填 `GROVE_S3_ENDPOINT`、`GROVE_S3_BUCKET`、`GROVE_S3_ACCESS_KEY_ID`、
+`GROVE_S3_SECRET_ACCESS_KEY`；可选 `GROVE_S3_REGION`（默认 `us-east-1`）、
+`GROVE_S3_PREFIX`（默认 `grove/`）、`GROVE_S3_PATH_STYLE`（默认 `true`）、
+`GROVE_FILE_TMP_DIR`。缺项或未知值**启动失败**（API 侧 `GroveApiSettings.problems()`；
+控制台/共用路径由 `ktem.file_store.validate_file_store()` 同样校验）。
+
+- **两种 S3 兼容端的配置**：RustFS → `GROVE_S3_ENDPOINT=https://s3.example`、
+  `GROVE_S3_PATH_STYLE=true`、`GROVE_S3_REGION=us-east-1`；Cloudflare R2 →
+  `GROVE_S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com`、`GROVE_S3_REGION=auto`。
+  客户端固定用 s3v4、path-style、`request/response_checksum_calculation=when_required`
+  （新版 boto3 默认的 aws-chunked checksum 会被 RustFS 拒为 `IncompleteBody`）。
+- **生命周期**：上传先写临时文件算 sha256/size，`put_file` 到 `uploads/`，临时文件立即删；
+  索引时取 `uploads/` 到临时文件（保留原文件名/后缀供 loader），成功后写 canonical 并删
+  `uploads/` 对象（失败保留 `uploads/` 供排查），临时文件 `finally` 删。删除文件删 uploads，
+  canonical 按 `index__{kb}__source` 引用计数删（无其他 source 行指向同一 sha 才删）；删 kb 在 s3 下
+  清 `{prefix}{kb}/`。local 模式行为不变（不改动已有 canonical 文件）。
+- **边界（不要混）**：只有文档原件走 S3。LanceDB docstore、`grove__files` / `index__*` SQLite
+  台账、chunk/markdown 缓存、模型缓存**仍本地**；向量 Qdrant / 图 FalkorDB 本来就远程。
+- **迁移**：
+  `.venv/bin/python scripts/migrate_filestore_to_s3.py`（默认 dry-run 打印清单；`--apply` 上传并逐条
+  校验 size+sha256、可续跑；`--delete-local` 仅在所有对象校验通过后删本地）。
+  `grove__files.sha256` 列由 API 启动时的幂等迁移补齐/回填（旧行取 `index__{kb}__source.path`）。
+  **切回 `local` 需反向迁移**（当前只提供 local→S3；没有反向脚本，需按同一布局从 S3 拷回）。
+
 ### 外部服务清单
 
 | 服务          | 用途                                   | 必需                               | 默认             |
@@ -237,7 +270,9 @@ Bearer token 鉴权（除 `GET /health`、`GET /openapi.json`、`GET /docs` 外�
 
 文档端点的元数据与状态机放在与 `ktem__index` 同库的 `grove__files` 表（列：`file_id`, `kb_id`,
 `file_name`, `content_type`, `size_bytes`, `status`, `status_reason`, `chunk_count`,
-`created_at`, `updated_at`, `indexed_at`），`doc_count` 改为该表的 `COUNT(*)`（全状态计入）。
+`created_at`, `updated_at`, `indexed_at`, `sha256`），`doc_count` 改为该表的 `COUNT(*)`（全状态计入）。
+`sha256` 是旧版本升级时幂等 `ALTER TABLE` 加上的列，旧行从 `index__{kb}__source.path` 回填
+（canonical 文件名）。
 既有库里由 UI 或 `scripts/grove_seed_demo.py` 索引的文档没有 `grove__files` 行：API 启动时以及
 首次查询某 kb 文件/描述时会从 `index__{kb}__source` 回填缺失行（`file_id`/`file_name`/`size` 取自
 source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index__{kb}__index` 中

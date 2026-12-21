@@ -40,6 +40,12 @@ def main() -> int:
     sqlalchemy = import_module("sqlalchemy")
     pipelines = import_module("ktem.index.file.semantica.pipelines")
     vector_backend = import_module("ktem.index.file.semantica.vector_backend")
+    file_store = import_module("ktem.file_store")
+    try:
+        file_store_mode = file_store.validate_file_store()
+    except ValueError as exc:
+        print(f"[reset] file store configuration error: {exc}", file=sys.stderr)
+        return 2
     backend = vector_backend.vector_backend_name()
     collection_name = vector_backend.collection_name_for(args.kb_id)
     store_dir = pipelines.semantica_store_dir(collection_name)
@@ -82,6 +88,14 @@ def main() -> int:
             session.execute(sqlalchemy.text(f"DELETE FROM {table}"))
         session.commit()
     print(f"[reset] cleared index tables for kb {args.kb_id}")
+
+    if file_store_mode == "s3":
+        store = file_store.get_file_store()
+        prefix = store.kb_prefix(str(args.kb_id))
+        removed_objects = store.delete_prefix(prefix)
+        print(f"[reset] removed {removed_objects} stored object(s) under {prefix}")
+    else:
+        print("[reset] file store is local; original files left untouched")
 
     if backend == "faiss":
         try:

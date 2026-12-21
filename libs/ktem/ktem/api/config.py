@@ -19,6 +19,8 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
+from ..file_store import FILE_STORE_MODES
+
 __all__ = [
     "LOCAL_EMBEDDING_DIM",
     "LOCAL_EMBEDDING_MODEL",
@@ -143,6 +145,19 @@ class GroveApiSettings:
     graph_port: int = 6379
     graph_password: str = ""
 
+    # --- document-original storage (GROVE_FILE_STORE) ---------------------
+    #: ``local`` (default, backwards compatible) or ``s3``. See
+    #: ``ktem.file_store``; the console path validates the same variables.
+    file_store: str = "local"
+    s3_endpoint: str = ""
+    s3_bucket: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_region: str = "us-east-1"
+    s3_prefix: str = "grove/"
+    s3_path_style: bool = True
+    file_tmp_dir: str = ""
+
     # --- embedding leg ----------------------------------------------------
     embedding_provider: str = "local"
     embedding_model: str = LOCAL_EMBEDDING_MODEL
@@ -214,6 +229,15 @@ class GroveApiSettings:
             graph_host=_env("KH_SEMANTICA_GRAPH_HOST", ""),
             graph_port=_env_int("KH_SEMANTICA_GRAPH_PORT", 6379),
             graph_password=_env("KH_SEMANTICA_GRAPH_PASSWORD", ""),
+            file_store=(_env("GROVE_FILE_STORE", "local") or "local").lower(),
+            s3_endpoint=_env("GROVE_S3_ENDPOINT", ""),
+            s3_bucket=_env("GROVE_S3_BUCKET", ""),
+            s3_access_key_id=_env("GROVE_S3_ACCESS_KEY_ID", ""),
+            s3_secret_access_key=_env("GROVE_S3_SECRET_ACCESS_KEY", ""),
+            s3_region=_env("GROVE_S3_REGION", "us-east-1") or "us-east-1",
+            s3_prefix=_env("GROVE_S3_PREFIX", "grove/") or "grove/",
+            s3_path_style=_env_bool("GROVE_S3_PATH_STYLE", True),
+            file_tmp_dir=_env("GROVE_FILE_TMP_DIR", ""),
             embedding_provider=provider,
             embedding_model=model,
             embedding_dimension=dimension,
@@ -316,6 +340,23 @@ class GroveApiSettings:
             found.append("KH_SEMANTICA_QDRANT_URL is empty")
         if not self.graph_host:
             found.append("KH_SEMANTICA_GRAPH_HOST is empty")
+        if self.file_store not in FILE_STORE_MODES:
+            found.append(
+                f"GROVE_FILE_STORE={self.file_store!r} is not supported; "
+                "supported values are: " + ", ".join(FILE_STORE_MODES)
+            )
+        elif self.file_store == "s3":
+            for name, value in (
+                ("GROVE_S3_ENDPOINT", self.s3_endpoint),
+                ("GROVE_S3_BUCKET", self.s3_bucket),
+                ("GROVE_S3_ACCESS_KEY_ID", self.s3_access_key_id),
+                ("GROVE_S3_SECRET_ACCESS_KEY", self.s3_secret_access_key),
+            ):
+                if not value:
+                    found.append(
+                        f"{name} is empty but GROVE_FILE_STORE=s3 "
+                        "(set it, or switch back to GROVE_FILE_STORE=local)"
+                    )
         if self.embedding_provider not in {"local", "api"}:
             found.append(
                 "KH_GROVE_EMBEDDING_PROVIDER must be 'local' or 'api', "

@@ -1,7 +1,12 @@
+import shutil
 from pathlib import Path
 from typing import Generator, Optional
 
-from kotaemon.base import BaseComponent, Document, Param
+from kotaemon.base import (  # type: ignore[import-not-found]
+    BaseComponent,
+    Document,
+    Param,
+)
 
 
 class BaseFileIndexRetriever(BaseComponent):
@@ -123,17 +128,20 @@ class BaseFileIndexIndexing(BaseComponent):
         Returns:
             the new file paths, relative to the file storage
         """
-        import shutil
-        from hashlib import sha256
-
         if not isinstance(file_paths, list):
             file_paths = [file_paths]
 
+        from ktem.file_store import get_file_store, kb_id_from_fspath, sha256_file
+
+        store = get_file_store()
         paths = []
         for file_path in file_paths:
-            with open(file_path, "rb") as f:
-                paths.append(sha256(f.read()).hexdigest())
-            shutil.copy(file_path, self.FSPath / paths[-1])
+            paths.append(sha256_file(file_path))
+            if store.mode == "s3":
+                kb_id = kb_id_from_fspath(self.FSPath)
+                store.put_file(store.canonical_key(kb_id, paths[-1]), file_path)
+            else:
+                shutil.copy(file_path, self.FSPath / paths[-1])
 
         return paths
 

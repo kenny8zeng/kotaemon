@@ -286,7 +286,28 @@ finally:
 - ⚠️ **`score` 是该后端自己的相似度（cosine，实测约 0.57–0.69），与 `/search` 默认 `vector_rerank` 的分数（0.99 量级）不同源**——别混用、别跨库比，也别拿去比 `min_score`；方向跟 `vectors.distance` 走，不保证 0~1。
 - **限制**：过滤只支持单键等值（`filter={"file_id": "..."}` 还行，`file_id IN (...)` 表达不了，要按文件筛就取多个候选再按 `metadata["file_id"]` 后过滤）；无 `count()`（点数看 `vectors.point_count`）；无 drop；**只读**（别用 `VectorStore` 的写方法动 collection，写路径归 Grove 的 API 或控制台）。多个 kb 各建各的 `VectorStore`，不跨库复用坐标。
 
-## 13. 参考文档（仓库内）
+## 13. 文档原件存储（`GROVE_FILE_STORE`）
+
+上传的文档原件字节可放对象存储，部署面开关（不是应用侧可控）：
+
+| `GROVE_FILE_STORE` | canonical 对象                            | 上传临时对象                                                                       |
+| ------------------ | ----------------------------------------- | ---------------------------------------------------------------------------------- |
+| `local`（默认）    | `KH_FILESTORAGE_PATH/index_{kb}/{sha256}` | `index_{kb}/uploads/{file_id}/{file_name}`                                         |
+| `s3`               | `{GROVE_S3_PREFIX}{kb}/files/{sha256}`    | `{GROVE_S3_PREFIX}{kb}/uploads/{file_id}/{file_name}`（文件名 URL-safe，中文保留） |
+
+- **配置**：`s3` 必填 `GROVE_S3_ENDPOINT` / `GROVE_S3_BUCKET` / `GROVE_S3_ACCESS_KEY_ID` /
+  `GROVE_S3_SECRET_ACCESS_KEY`；可选 `GROVE_S3_REGION`（默认 `us-east-1`）、`GROVE_S3_PREFIX`
+  （默认 `grove/`）、`GROVE_S3_PATH_STYLE`（默认 `true`）、`GROVE_FILE_TMP_DIR`。缺项/未知值启动失败。
+  RustFS：endpoint + `GROVE_S3_PATH_STYLE=true` + region `us-east-1`；R2：endpoint
+  `https://<account-id>.r2.cloudflarestorage.com` + `GROVE_S3_REGION=auto`。
+- **边界**：只有文档原件在 S3；LanceDB docstore、SQLite 台账（`grove__files` / `index__*`）、
+  chunk/markdown 与模型缓存仍本地；向量 Qdrant / 图 FalkorDB 本来就远程。对象存储不通过 API
+  下载（无下载端点），接入方仍按 §4/§12 走检索/问答或直连向量/图。
+- **运维**：`scripts/migrate_filestore_to_s3.py` 做 local→S3 迁移（默认 dry-run；`--apply` 逐条校验
+  size+sha256；`--delete-local` 校验全过后删本地）。**切回 `local` 需反向迁移**（目前无反向脚本，
+  按同样布局从 S3 拷回 `KH_FILESTORAGE_PATH`）。
+
+## 14. 参考文档（仓库内）
 
 | #   | 文档                                          | 解决什么问题                                                           | 什么时候看         |
 | --- | --------------------------------------------- | ---------------------------------------------------------------------- | ------------------ |

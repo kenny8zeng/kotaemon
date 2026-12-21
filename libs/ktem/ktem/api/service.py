@@ -24,6 +24,7 @@ import logging
 import mimetypes
 import re
 import secrets
+import shutil
 import time
 import uuid
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from ..file_store import get_file_store, sha256_file, tmp_dir
 from . import ontology as ontology_serializer
 from .config import GroveApiSettings
 from .descriptor import (
@@ -80,7 +82,7 @@ from .index_store import (
     update_index_metadata,
 )
 from .schema import FieldProblem, validate_payload
-from .worker import KbWorker, remove_upload_dir, upload_path
+from .worker import KbWorker, remove_file_bytes
 
 __all__ = [
     "KnowledgeBaseService",
@@ -609,28 +611,48 @@ class KnowledgeBaseService:
         content_type = _normalized_content_type(upload.content_type)
         _validate_upload_media(file_name, content_type)
         file_id = str(uuid.uuid4())
-        path = upload_path(str(row.kb_id), file_id, file_name)
+        store = get_file_store()
+        upload_key = store.upload_key(str(row.kb_id), file_id, file_name)
+        work_dir = tmp_dir() / f"upload-{uuid.uuid4().hex}"
+        path = work_dir / Path(file_name).name
+        sha256 = ""
+        size_bytes = 0
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            work_dir.mkdir(parents=True, exist_ok=False)
             path.write_bytes(upload.data)
+            sha256 = sha256_file(path)
+            size_bytes = path.stat().st_size
+            try:
+                store.put_file(upload_key, path)
+            except Exception as exc:  # noqa: BLE001 - object store failure is 503
+                raise GroveError(
+                    "upstream_unavailable",
+                    f"cannot store uploaded file: {exc}",
+                    retry_after_seconds=STORAGE_RETRY_AFTER,
+                ) from exc
         except OSError as exc:
-            remove_upload_dir(str(row.kb_id), file_id)
             raise GroveError(
                 "upstream_unavailable",
                 f"cannot store uploaded file: {exc}",
                 retry_after_seconds=STORAGE_RETRY_AFTER,
             ) from exc
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
         try:
             record = create_file_record(
                 file_id=file_id,
                 kb_id=str(row.kb_id),
                 file_name=file_name,
                 content_type=content_type,
-                size_bytes=len(upload.data),
+                size_bytes=size_bytes,
                 created_at=_now_iso(),
+                sha256=sha256,
             )
         except Exception:
-            remove_upload_dir(str(row.kb_id), file_id)
+            try:
+                store.delete(upload_key)
+            except Exception:  # noqa: BLE001 - best-effort rollback
+                logger.warning("cannot roll back uploaded object %s", upload_key)
             raise
         self.worker.wake()
         return _file_object(record)
@@ -683,6 +705,8 @@ class KnowledgeBaseService:
             raise GroveError("not_found", "file not found")
         try:
             self.worker.runner.delete_file(row, record)
+            purge_file_source_rows(str(row.kb_id), file_id)
+            remove_file_bytes(str(row.kb_id), record)
         except GroveError:
             raise
         except Exception as exc:  # noqa: BLE001 - storage failure is a 503
@@ -691,8 +715,6 @@ class KnowledgeBaseService:
                 f"cannot delete file {file_id}: {type(exc).__name__}: {exc}",
                 retry_after_seconds=STORAGE_RETRY_AFTER,
             ) from exc
-        purge_file_source_rows(str(row.kb_id), file_id)
-        remove_upload_dir(str(row.kb_id), file_id)
         delete_file_record(str(row.kb_id), file_id)
         self.worker.wake()
 

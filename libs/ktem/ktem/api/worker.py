@@ -18,14 +18,15 @@ in-memory index objects.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import shutil
 import sqlite3
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..file_store import FileStore, LocalFileStore, get_file_store, sha256_file, tmp_dir
 from .config import GroveApiSettings
 from .errors import GroveError
 from .index_store import (
@@ -52,6 +53,7 @@ __all__ = [
     "KbTaskRunner",
     "KbTaskRunnerLike",
     "KbWorker",
+    "remove_file_bytes",
     "upload_dir",
     "upload_path",
     "remove_upload_dir",
@@ -125,6 +127,81 @@ def upload_path(kb_id: str, file_id: str, file_name: str) -> Path:
 
 def remove_upload_dir(kb_id: str, file_id: str) -> None:
     shutil.rmtree(upload_dir(kb_id, file_id), ignore_errors=True)
+
+
+def _resolve_file_sha(kb_id: str, file_record: FileRecord) -> str | None:
+    """The SHA-256 of a file's canonical object, from the row or its source."""
+    if file_record.sha256:
+        return str(file_record.sha256)
+    path = index_db_path()
+    if not path.is_file():
+        return None
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        table = f"index__{_safe_kb_id(str(kb_id))}__source"
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if exists is None:
+            return None
+        row = connection.execute(
+            f"SELECT path FROM {table} WHERE id = ?",  # noqa: S608
+            (str(file_record.file_id),),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    if row is None or row[0] in (None, ""):
+        return None
+    return str(row[0])
+
+
+def _canonical_still_referenced(kb_id: str, sha256: str, exclude_file_id: str) -> bool:
+    """Whether another source row of the kb still points at this canonical."""
+    path = index_db_path()
+    if not path.is_file():
+        return False
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        table = f"index__{_safe_kb_id(str(kb_id))}__source"
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if exists is None:
+            return False
+        rows = connection.execute(
+            f"SELECT id FROM {table} WHERE path = ?",  # noqa: S608
+            (sha256,),
+        ).fetchall()
+        return any(str(row[0]) != str(exclude_file_id) for row in rows)
+    except sqlite3.Error:
+        # Conservative: an unreadable ledger must not delete a live original.
+        return True
+    finally:
+        connection.close()
+
+
+def _remove_file_bytes_with(
+    store: FileStore,
+    kb_id: str,
+    file_record: FileRecord,
+    sha256: str | None = None,
+) -> None:
+    """Drop one upload's bytes and its canonical original when unreferenced."""
+    sha = sha256 if sha256 is not None else _resolve_file_sha(kb_id, file_record)
+    store.delete_prefix(store.upload_prefix(kb_id, file_record.file_id))
+    if store.mode != "s3" or not sha:
+        return
+    if not _canonical_still_referenced(kb_id, sha, file_record.file_id):
+        store.delete(store.canonical_key(kb_id, sha))
+
+
+def remove_file_bytes(kb_id: str, file_record: FileRecord) -> None:
+    """Delete one file's stored bytes through the deployment's file store."""
+    _remove_file_bytes_with(get_file_store(), kb_id, file_record)
 
 
 # --- provisioning / teardown ---------------------------------------------
@@ -363,14 +440,6 @@ def _has_index_artifacts(row: IndexRow, file_id: str) -> bool:
     return False
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _source_ledger_name(session: Any, source_cls: Any, file_record: FileRecord) -> str:
     """A ``Source.name`` no other row of this kb already holds.
 
@@ -411,8 +480,25 @@ class KbTaskRunner:
     without Qdrant/FalkorDB or a filesystem layout.
     """
 
-    def __init__(self, settings: GroveApiSettings):
+    def __init__(self, settings: GroveApiSettings, file_store: FileStore | None = None):
         self.settings = settings
+        self._file_store = file_store
+
+    def _runner_store(self) -> FileStore:
+        return self._file_store if self._file_store is not None else get_file_store()
+
+    def _pipeline_store(self, pipeline: Any) -> FileStore:
+        """The store to write canonical originals through while indexing.
+
+        In local mode the pipeline's own ``FSPath`` (``.../index_{id}``) is the
+        legacy root, so the canonical lands exactly where it used to; in s3
+        mode the deployment store is authoritative and ``FSPath`` is unused.
+        """
+        store = self._runner_store()
+        fs_path = getattr(pipeline, "FSPath", None)
+        if store.mode == "local" and fs_path is not None:
+            return LocalFileStore(base=Path(str(fs_path)).parent)
+        return store
 
     def provision(self, row: IndexRow) -> None:
         kb_id = str(row.kb_id)
@@ -422,13 +508,18 @@ class KbTaskRunner:
         for collection in _collection_names(row):
             _evict_vector_store_cache(collection)
         _create_index_tables(row)
-        _create_storage_dir(kb_id)
+        if self._runner_store().mode == "local":
+            _create_storage_dir(kb_id)
 
     def delete(self, row: IndexRow) -> None:
         kb_id = str(row.kb_id)
         _delete_file_records(kb_id)
         _drop_index_tables(kb_id)
-        _remove_storage_dir(kb_id)
+        store = self._runner_store()
+        if store.mode == "s3":
+            store.delete_prefix(store.kb_prefix(kb_id))
+        else:
+            _remove_storage_dir(kb_id)
         for collection in _collection_names(row):
             if self.settings.vector_backend == "qdrant":
                 _delete_qdrant_collection(self.settings, collection)
@@ -470,10 +561,9 @@ class KbTaskRunner:
         from ktem.db.models import engine
         from sqlalchemy.orm import Session
 
-        file_hash = _sha256_file(path)
-        fs_dir = Path(str(pipeline.FSPath))
-        fs_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, fs_dir / file_hash)
+        file_hash = sha256_file(path)
+        store = self._pipeline_store(pipeline)
+        store.put_file(store.canonical_key(str(file_record.kb_id), file_hash), path)
         with Session(engine) as session:
             source = pipeline.Source(
                 id=file_record.file_id,
@@ -494,44 +584,70 @@ class KbTaskRunner:
         per_file.delete_file(file_record.file_id)
 
     def index_file(self, row: IndexRow, file_record: FileRecord) -> int:
-        """Parse, chunk, embed and write one uploaded file; returns chunk count."""
+        """Parse, chunk, embed and write one uploaded file; returns chunk count.
+
+        The upload is fetched into a temp file (the loader needs a real path
+        with the original filename/suffix), indexed, copied to the canonical
+        object and only then dropped from ``uploads/``. A failed run keeps the
+        upload for inspection; the temp file is always removed.
+        """
         kb_id = str(row.kb_id)
-        path = upload_path(kb_id, file_record.file_id, file_record.file_name)
-        if not path.is_file():
+        store = self._runner_store()
+        upload_key = store.upload_key(kb_id, file_record.file_id, file_record.file_name)
+        if not store.exists(upload_key):
             raise GroveError(
                 "internal",
-                f"uploaded file for {file_record.file_id} is missing at {path}",
+                f"uploaded file for {file_record.file_id} is missing at "
+                f"{upload_key}",
             )
-        index = self._build_index(row)
-        doc_pipeline = index.get_indexing_pipeline({}, None)
-        if _has_index_artifacts(row, file_record.file_id):
-            # An interrupted earlier run may have written partial legs; clean
-            # them before indexing again.
-            per_file = doc_pipeline.route(Path(file_record.file_name or "file.txt"))
-            per_file.delete_file(file_record.file_id)
-        self._store_uploaded_source(doc_pipeline, file_record, path)
-        per_file = doc_pipeline.route(path)
-        from llama_index.core.readers.file.base import default_file_metadata_func
+        work_dir = tmp_dir() / f"index-{uuid.uuid4().hex}"
+        basename = Path(
+            str(file_record.file_name or "file.txt").replace("\\", "/")
+        ).name
+        if not basename or basename in (".", ".."):
+            basename = "file.txt"
+        path = work_dir / basename
+        try:
+            work_dir.mkdir(parents=True, exist_ok=False)
+            store.get_file(upload_key, path)
+            index = self._build_index(row)
+            doc_pipeline = index.get_indexing_pipeline({}, None)
+            if _has_index_artifacts(row, file_record.file_id):
+                # An interrupted earlier run may have written partial legs; clean
+                # them before indexing again.
+                per_file = doc_pipeline.route(Path(file_record.file_name or "file.txt"))
+                per_file.delete_file(file_record.file_id)
+            self._store_uploaded_source(doc_pipeline, file_record, path)
+            per_file = doc_pipeline.route(path)
+            from llama_index.core.readers.file.base import default_file_metadata_func
 
-        extra_info = default_file_metadata_func(str(path))
-        extra_info["file_id"] = file_record.file_id
-        extra_info["collection_name"] = getattr(per_file, "collection_name", "") or ""
-        docs = per_file.loader.load_data(path, extra_info=extra_info)
-        chunk_stream = per_file.handle_docs(
-            docs, file_record.file_id, file_record.file_name
-        )
-        while True:
-            try:
-                next(chunk_stream)
-            except StopIteration:
-                break
-        per_file.finish(file_record.file_id, path)
-        return chunk_count_for_file(kb_id, file_record.file_id)
+            extra_info = default_file_metadata_func(str(path))
+            extra_info["file_id"] = file_record.file_id
+            extra_info["collection_name"] = (
+                getattr(per_file, "collection_name", "") or ""
+            )
+            docs = per_file.loader.load_data(path, extra_info=extra_info)
+            chunk_stream = per_file.handle_docs(
+                docs, file_record.file_id, file_record.file_name
+            )
+            while True:
+                try:
+                    next(chunk_stream)
+                except StopIteration:
+                    break
+            per_file.finish(file_record.file_id, path)
+            chunk_count = chunk_count_for_file(kb_id, file_record.file_id)
+            store.delete(upload_key)
+            return chunk_count
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def delete_file(self, row: IndexRow, file_record: FileRecord) -> None:
-        """Synchronously remove one file's indexed legs and uploaded bytes."""
+        """Synchronously remove one file's indexed legs and stored bytes."""
+        kb_id = str(row.kb_id)
+        sha = _resolve_file_sha(kb_id, file_record)
         self._delete_indexed_artifacts(row, file_record)
-        remove_upload_dir(str(row.kb_id), file_record.file_id)
+        _remove_file_bytes_with(self._runner_store(), kb_id, file_record, sha)
 
 
 class KbTaskRunnerLike(Protocol):

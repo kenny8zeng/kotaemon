@@ -5,17 +5,25 @@ from functools import cache
 from pathlib import Path
 from typing import Optional
 
+from ktem.file_store import validate_file_store
 from theflow.settings import settings
 from theflow.utils.modules import deserialize
 
-from kotaemon.base import BaseComponent
-from kotaemon.storages import BaseDocumentStore, BaseVectorStore
+from kotaemon.base import BaseComponent  # type: ignore[import-not-found]
+from kotaemon.storages import (  # type: ignore[import-not-found]
+    BaseDocumentStore,
+    BaseVectorStore,
+)
 
 logger = logging.getLogger(__name__)
 
 
 filestorage_path = Path(settings.KH_FILESTORAGE_PATH)
-filestorage_path.mkdir(parents=True, exist_ok=True)
+# Fail fast at console startup on a missing/unknown GROVE_FILE_STORE; in s3
+# mode the original documents live in the object store and nothing is kept
+# under KH_FILESTORAGE_PATH.
+if validate_file_store() == "local":
+    filestorage_path.mkdir(parents=True, exist_ok=True)
 
 
 @cache

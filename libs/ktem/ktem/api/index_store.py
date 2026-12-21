@@ -590,8 +590,49 @@ def _create_files_table(connection: sqlite3.Connection) -> None:
         "chunk_count INTEGER NOT NULL DEFAULT 0, "
         "created_at TEXT NOT NULL, "
         "updated_at TEXT NOT NULL, "
-        "indexed_at TEXT)"
+        "indexed_at TEXT, "
+        "sha256 TEXT)"
     )
+    _ensure_sha256_column(connection)
+
+
+def _ensure_sha256_column(connection: sqlite3.Connection) -> bool:
+    """Idempotent migration: add ``sha256`` to an existing ``grove__files``."""
+    if not _table_exists(connection, "grove__files"):
+        return False
+    columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(grove__files)")
+    }
+    if "sha256" in columns:
+        return False
+    connection.execute("ALTER TABLE grove__files ADD COLUMN sha256 TEXT")
+    return True
+
+
+_FILE_COLUMNS = (
+    "file_id",
+    "kb_id",
+    "file_name",
+    "content_type",
+    "size_bytes",
+    "status",
+    "status_reason",
+    "chunk_count",
+    "created_at",
+    "updated_at",
+    "indexed_at",
+)
+
+
+def _select_file_columns(connection: sqlite3.Connection) -> str:
+    """Column list for a ``FileRecord`` read, preferring the ``sha256`` column."""
+    columns = ", ".join(_FILE_COLUMNS)
+    if not _table_exists(connection, "grove__files"):
+        return columns
+    present = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(grove__files)")
+    }
+    return columns + (", sha256" if "sha256" in present else "")
 
 
 @dataclass(frozen=True)
@@ -609,6 +650,7 @@ class FileRecord:
     created_at: str
     updated_at: str
     indexed_at: str | None
+    sha256: str | None = None
 
 
 def now_iso() -> str:
@@ -629,6 +671,7 @@ def _file_record_from_row(row: tuple) -> FileRecord:
         created_at=str(row[8] or ""),
         updated_at=str(row[9] or ""),
         indexed_at=None if row[10] is None else str(row[10]),
+        sha256=str(row[11]) if len(row) > 11 and row[11] is not None else None,
     )
 
 
@@ -702,6 +745,11 @@ def _files_backfill_needed(kb_id: str) -> bool:
             return False
         if not has_files:
             return True
+        columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(grove__files)")
+        }
+        if "sha256" not in columns:
+            return True
         row = connection.execute(
             f"SELECT COUNT(*) FROM {source} s WHERE NOT EXISTS "  # noqa: S608
             "(SELECT 1 FROM grove__files f WHERE f.file_id = s.id)"
@@ -719,10 +767,11 @@ def _backfill_kb(connection: sqlite3.Connection, kb_id: str) -> int:
     if not _table_exists(connection, source):
         return 0
     rows = connection.execute(
-        f"SELECT id, name, size, date_created FROM {source} ORDER BY id"  # noqa: S608
+        f"SELECT id, name, path, size, date_created FROM {source} "  # noqa: S608
+        "ORDER BY id"
     ).fetchall()
     inserted = 0
-    for source_id, name, size, date_created in rows:
+    for source_id, name, source_path, size, date_created in rows:
         if source_id in (None, ""):
             continue
         file_id = str(source_id)
@@ -735,8 +784,8 @@ def _backfill_kb(connection: sqlite3.Connection, kb_id: str) -> int:
         connection.execute(
             "INSERT INTO grove__files (file_id, kb_id, file_name, "
             "content_type, size_bytes, status, status_reason, chunk_count, "
-            "created_at, updated_at, indexed_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "created_at, updated_at, indexed_at, sha256) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 file_id,
                 kb_id,
@@ -749,10 +798,29 @@ def _backfill_kb(connection: sqlite3.Connection, kb_id: str) -> int:
                 timestamp,
                 timestamp,
                 timestamp,
+                None if source_path is None else str(source_path),
             ),
         )
         inserted += 1
     return inserted
+
+
+def _backfill_sha256_kb(connection: sqlite3.Connection, kb_id: str) -> int:
+    """Fill ``grove__files.sha256`` on legacy rows from ``source.path``."""
+    source = f"index__{kb_id}__source"
+    if not _table_exists(connection, source):
+        return 0
+    cursor = connection.execute(
+        "UPDATE grove__files "  # noqa: S608
+        f"SET sha256 = (SELECT s.path FROM {source} s "  # noqa: S608
+        "WHERE s.id = grove__files.file_id) "
+        "WHERE kb_id = ? AND (sha256 IS NULL OR sha256 = '') "
+        "AND EXISTS (SELECT 1 FROM "
+        f"{source} s WHERE s.id = grove__files.file_id "  # noqa: S608
+        "AND s.path IS NOT NULL AND s.path != '')",
+        (kb_id,),
+    )
+    return int(cursor.rowcount or 0)
 
 
 def ensure_files_backfilled(kb_id: str) -> None:
@@ -763,19 +831,23 @@ def ensure_files_backfilled(kb_id: str) -> None:
         return
     with _write_transaction() as connection:
         _create_files_table(connection)
+        _ensure_sha256_column(connection)
         _backfill_kb(connection, kb_id)
+        _backfill_sha256_kb(connection, kb_id)
 
 
 def backfill_all_files() -> int:
-    """Create ``grove__files`` and backfill every kb (called at API startup)."""
+    """Create/backfill ``grove__files`` and backfill every kb (API startup)."""
     with _write_transaction() as connection:
         _create_files_table(connection)
+        _ensure_sha256_column(connection)
         rows = connection.execute("SELECT id FROM ktem__index ORDER BY id").fetchall()
         total = 0
         for (raw_kb_id,) in rows:
             kb_id = str(raw_kb_id)
             if kb_id.isalnum():
                 total += _backfill_kb(connection, kb_id)
+                _backfill_sha256_kb(connection, kb_id)
         return total
 
 
@@ -822,15 +894,17 @@ def create_file_record(
     content_type: str | None,
     size_bytes: int,
     created_at: str,
+    sha256: str | None = None,
 ) -> FileRecord:
     """Insert a pending file row (creating ``grove__files`` on first use)."""
     with _write_transaction() as connection:
         _create_files_table(connection)
+        _ensure_sha256_column(connection)
         connection.execute(
             "INSERT INTO grove__files (file_id, kb_id, file_name, "
             "content_type, size_bytes, status, status_reason, chunk_count, "
-            "created_at, updated_at, indexed_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "created_at, updated_at, indexed_at, sha256) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 file_id,
                 kb_id,
@@ -843,6 +917,7 @@ def create_file_record(
                 created_at,
                 created_at,
                 None,
+                sha256,
             ),
         )
     return FileRecord(
@@ -857,6 +932,7 @@ def create_file_record(
         created_at=created_at,
         updated_at=created_at,
         indexed_at=None,
+        sha256=sha256,
     )
 
 
@@ -869,10 +945,9 @@ def list_file_records(kb_id: str, limit: int, offset: int) -> list[FileRecord]:
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         try:
+            columns = _select_file_columns(connection)
             rows = connection.execute(
-                "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
-                "status, status_reason, chunk_count, created_at, updated_at, "
-                "indexed_at FROM grove__files WHERE kb_id = ? "
+                f"SELECT {columns} FROM grove__files WHERE kb_id = ? "  # noqa: S608
                 "ORDER BY created_at ASC, file_id ASC LIMIT ? OFFSET ?",
                 (kb_id, int(limit), int(offset)),
             ).fetchall()
@@ -900,10 +975,9 @@ def get_file_record(kb_id: str, file_id: str) -> FileRecord | None:
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         try:
+            columns = _select_file_columns(connection)
             row = connection.execute(
-                "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
-                "status, status_reason, chunk_count, created_at, updated_at, "
-                "indexed_at FROM grove__files "
+                f"SELECT {columns} FROM grove__files "  # noqa: S608
                 "WHERE kb_id = ? AND file_id = ?",
                 (kb_id, file_id),
             ).fetchone()
@@ -956,6 +1030,7 @@ def claim_pending_file(file_id: str, updated_at: str) -> FileRecord | None:
     with _write_transaction() as connection:
         if not _table_exists(connection, "grove__files"):
             return None
+        _ensure_sha256_column(connection)
         cursor = connection.execute(
             "UPDATE grove__files SET status = 'indexing', status_reason = NULL, "
             "updated_at = ? WHERE file_id = ? AND status = 'pending'",
@@ -963,10 +1038,9 @@ def claim_pending_file(file_id: str, updated_at: str) -> FileRecord | None:
         )
         if cursor.rowcount == 0:
             return None
+        columns = _select_file_columns(connection)
         row = connection.execute(
-            "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
-            "status, status_reason, chunk_count, created_at, updated_at, "
-            "indexed_at FROM grove__files WHERE file_id = ?",
+            f"SELECT {columns} FROM grove__files WHERE file_id = ?",  # noqa: S608
             (file_id,),
         ).fetchone()
     return _file_record_from_row(row) if row else None
@@ -1010,11 +1084,10 @@ def list_pending_files() -> list[FileRecord]:
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         try:
+            columns = _select_file_columns(connection)
             rows = connection.execute(
-                "SELECT file_id, kb_id, file_name, content_type, size_bytes, "
-                "status, status_reason, chunk_count, created_at, updated_at, "
-                "indexed_at FROM grove__files WHERE status = 'pending' "
-                "ORDER BY created_at ASC, file_id ASC"
+                f"SELECT {columns} FROM grove__files "  # noqa: S608
+                "WHERE status = 'pending' ORDER BY created_at ASC, file_id ASC"
             ).fetchall()
         except sqlite3.OperationalError as exc:
             if "no such table" in str(exc).lower():

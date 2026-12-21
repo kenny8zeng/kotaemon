@@ -553,6 +553,7 @@ class FileIndexPage(BasePage):
 
     def delete_event(self, file_id):
         file_name = ""
+        sha256_value = None
         with Session(engine) as session:
             source = session.execute(
                 select(self._index._resources["Source"]).where(
@@ -561,6 +562,7 @@ class FileIndexPage(BasePage):
             ).first()
             if source:
                 file_name = source[0].name
+                sha256_value = source[0].path
                 session.delete(source[0])
 
             vs_ids, ds_ids = [], []
@@ -580,6 +582,16 @@ class FileIndexPage(BasePage):
         if vs_ids:
             self._index._vs.delete(vs_ids)
         self._index._docstore.delete(ds_ids)
+
+        if sha256_value:
+            from .pipelines import _release_canonical_original
+
+            if self._index._fs_path is not None:
+                _release_canonical_original(
+                    self._index._resources["Source"],
+                    self._index._fs_path,
+                    sha256_value,
+                )
 
         gr.Info(f"File {file_name} has been deleted")
 

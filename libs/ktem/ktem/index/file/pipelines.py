@@ -17,6 +17,7 @@ import tiktoken
 from decouple import config
 from ktem.db.models import engine
 from ktem.embeddings.manager import embedding_models_manager
+from ktem.file_store import get_file_store, kb_id_from_fspath
 from ktem.llms.manager import llms
 from ktem.rerankings.manager import reranking_models_manager
 from llama_index.core.readers.base import BaseReader
@@ -327,6 +328,23 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
         return retriever
 
 
+def _release_canonical_original(source_cls, fspath, sha256_value):
+    """Delete a canonical original once no ``Source`` row references it (s3)."""
+    if not sha256_value:
+        return False
+    store = get_file_store()
+    if store.mode != "s3":
+        return False
+    with Session(engine) as session:
+        remaining = session.execute(
+            select(source_cls.id).where(source_cls.path == sha256_value)
+        ).first()
+    if remaining is not None:
+        return False
+    kb_id = kb_id_from_fspath(fspath)
+    return store.delete(store.canonical_key(kb_id, str(sha256_value)))
+
+
 class IndexPipeline(BaseComponent):
     """Index a single file"""
 
@@ -524,7 +542,12 @@ class IndexPipeline(BaseComponent):
         with file_path.open("rb") as fi:
             file_hash = sha256(fi.read()).hexdigest()
 
-        shutil.copy(file_path, self.FSPath / file_hash)
+        store = get_file_store()
+        if store.mode == "s3":
+            kb_id = kb_id_from_fspath(self.FSPath)
+            store.put_file(store.canonical_key(kb_id, file_hash), file_path)
+        else:
+            shutil.copy(file_path, self.FSPath / file_hash)
         source = self.Source(
             name=file_path.name,
             path=file_hash,
@@ -578,6 +601,10 @@ class IndexPipeline(BaseComponent):
             file_id: the file id
         """
         with Session(engine) as session:
+            source = session.execute(
+                select(self.Source).where(self.Source.id == file_id)
+            ).first()
+            sha256_value = source[0].path if source else None
             session.execute(delete(self.Source).where(self.Source.id == file_id))
             vs_ids, ds_ids = [], []
             index = session.execute(
@@ -595,6 +622,7 @@ class IndexPipeline(BaseComponent):
             self.VS.delete(vs_ids)
         if ds_ids:
             self.DS.delete(ds_ids)
+        _release_canonical_original(self.Source, self.FSPath, sha256_value)
 
     def run(
         self, file_path: str | Path, reindex: bool, **kwargs
