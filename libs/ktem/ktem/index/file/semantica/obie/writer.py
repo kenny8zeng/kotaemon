@@ -100,15 +100,37 @@ DETACH DELETE e RETURN count(e)
 
 _UNSAFE_REL_CHARS = re.compile(r"[^0-9A-Za-z_]")
 _WHITESPACE = re.compile(r"\s+")
+#: Punctuation/quotes stripped from both ends of an entity name.
+_EDGE_PUNCT = " \t\r\n\"'“”‘’「」『』《》〈〉【】〔〕()（）[]，,。.；;：:！!？?、·•—–-_/|~`"
+#: Particles dropped from the end ("整车的" -> "整车"). Kept minimal on
+#: purpose: aggressive rewriting would merge entities the ontology treats as
+#: distinct.
+_TRAILING_PARTICLES = ("的",)
+
+
+def clean_entity_name(name: str) -> str:
+    """Display form: trimmed, no edge punctuation/quotes, collapsed whitespace."""
+    text = _WHITESPACE.sub(" ", str(name or "")).strip()
+    while True:
+        previous = text
+        text = text.strip(_EDGE_PUNCT)
+        for suffix in _TRAILING_PARTICLES:
+            if text.endswith(suffix) and len(text) > len(suffix):
+                text = text[: -len(suffix)].rstrip()
+        text = text.strip(_EDGE_PUNCT)
+        if text == previous:
+            break
+    return text
 
 
 def normalize_entity_name(name: str) -> str:
     """Canonical entity name for the business key.
 
-    Trim, collapse internal whitespace and lowercase ASCII (Chinese characters
-    are unaffected by ``lower()`` and kept as written).
+    Trim, strip edge punctuation/quotes, drop a trailing "的", collapse
+    internal whitespace and lowercase ASCII (Chinese characters are unaffected
+    by ``lower()`` and kept as written).
     """
-    return _WHITESPACE.sub(" ", str(name or "").strip()).lower()
+    return clean_entity_name(name).lower()
 
 
 def entity_biz_id(collection: str, ontology_class: str, name: str) -> str:
@@ -184,7 +206,8 @@ class ObieGraphWriter:
         """MERGE one chunk's entities, MENTION edges and relation edges."""
         entity_rows: dict[str, dict[str, Any]] = {}
         for item in entities:
-            name, ontology_class = _entity_fields(item)
+            raw_name, ontology_class = _entity_fields(item)
+            name = clean_entity_name(raw_name)
             if not name or not ontology_class:
                 continue
             biz_id = entity_biz_id(self.collection, ontology_class, name)
@@ -211,8 +234,8 @@ class ObieGraphWriter:
         relation_rows: dict[str, list[dict[str, Any]]] = {}
         seen_relations: set[tuple[str, str, str]] = set()
         for item in relations:
-            subject_name = str(item.get("subject") or "").strip()
-            object_name = str(item.get("object") or "").strip()
+            subject_name = clean_entity_name(str(item.get("subject") or ""))
+            object_name = clean_entity_name(str(item.get("object") or ""))
             subject_class = str(item.get("subject_class") or "").strip()
             object_class = str(item.get("object_class") or "").strip()
             predicate = str(item.get("predicate") or "").strip()

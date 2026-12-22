@@ -362,8 +362,10 @@ source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index_
   关库保持原行为——只写 `GroveChunk`，图里不出现实体。
 - 索引写腿完成后由后台线程逐 chunk 抽取（`semantica/obie/runner.py`），`GroveChunk` 结构与写入完全不动。
   Prompt 注入本体词表与 domain/range；`SchemaValidator` 确定性门禁；失败只记日志，不影响向量检索与索引状态。
-- 节点 `:GroveEntity`：`biz_id = {collection}:entity:{ontology_class}:{归一化 name}`（strip/小写/压缩空白，中文保持原样），
-  属性 `name` / `ontology_class` / `collection`，MERGE 幂等。
+- 节点 `:GroveEntity`：`biz_id = {collection}:entity:{ontology_class}:{归一化 name}`（strip/去首尾引号与标点/压缩空白/去尾部「的」/ASCII 小写，中文保持原样），
+  属性 `name` / `ontology_class` / `collection`，MERGE 幂等；同类且归一后同名的实体合并为同一节点。
+  Prompt 要求 `entity.text` 为简洁规范的名词短语（建议 ≤20 字，去整句/从句、保留区分性限定与数字单位、不带引号句号），
+  并给出正反例。
 - 边 `:MENTION`：`(GroveChunk)-[:MENTION]->(GroveEntity)`；本体谓词关系边：
   `(GroveEntity)-[:<谓词安全名>]->(GroveEntity)`，带 `collection` + `file_id`（及 `chunk_biz_id` / `predicate`）
   以支持按文件清理、重抽幂等。
@@ -374,11 +376,13 @@ source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index_
   （`node_label` 仍为 `GroveChunk`，`node_count` 仍只数 `GroveChunk`）；其余库仍 `grove-chunk-1`。
 - 模型配置默认复用 `GROVE_CHAT_*`，可用 `GROVE_OBIE_API_BASE` / `GROVE_OBIE_API_KEY` / `GROVE_OBIE_MODEL` 覆盖。
 
-**已有文档回填**（例如试点库 kb2；`--dry-run` 先看 chunk 数，`--force` 忽略 `obie_enabled=false`）：
+**已有文档回填**（例如试点库 kb2；`--dry-run` 先看 chunk 数，`--force` 忽略 `obie_enabled=false`，
+`--rebuild` 先清该 collection 的 `GroveEntity`/`MENTION`/关系边再重抽，幂等）：
 
 ```bash
 python scripts/obie_extract_kb.py --kb-id 2 --dry-run
 python scripts/obie_extract_kb.py --kb-id 2
+python scripts/obie_extract_kb.py --kb-id 2 --rebuild
 ```
 
 直连图查询（路径 B，只读）示例：

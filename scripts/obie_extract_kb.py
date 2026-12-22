@@ -12,6 +12,8 @@ Usage (inside the deployment container, where the model env is present):
     $GB scripts/obie_extract_kb.py --kb-id 2 --dry-run
     $GB scripts/obie_extract_kb.py --kb-id 2
     $GB scripts/obie_extract_kb.py --kb-id 2 --force   # ignore obie_enabled=false
+    $GB scripts/obie_extract_kb.py --kb-id 2 --rebuild  # wipe the collection's
+                                                        # entities/edges first
 
 Credentials are never printed: the OpenAI-compatible endpoint comes from
 ``GROVE_OBIE_*`` (falling back to ``GROVE_CHAT_*``) and the key stays in the
@@ -62,6 +64,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--force",
         action="store_true",
         help="忽略 kb config 的 obie_enabled=false（本体仍需存在）",
+    )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="重抽前先清空该 collection 的 GroveEntity/MENTION/关系边（幂等）",
     )
     return parser.parse_args(argv)
 
@@ -189,6 +196,26 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if args.rebuild:
+        from ktem.index.file.semantica.obie.writer import (  # type: ignore
+            ObieGraphWriter,
+        )
+
+        try:
+            cleared = ObieGraphWriter(
+                collection, store=store
+            ).delete_collection_extraction()
+        except Exception as exc:  # noqa: BLE001 - rebuild cleanup is fatal here
+            _evict_graph_store(collection)
+            print(
+                f"[kb{args.kb_id}] 清理旧抽取失败：{exc}",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f"[kb{args.kb_id}] rebuild: 已清理 {cleared} 个 GroveEntity" "（含 MENTION/关系边）"
+        )
 
     started = time.perf_counter()
     try:

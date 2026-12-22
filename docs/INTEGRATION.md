@@ -251,7 +251,8 @@ g.close()
 - **返回值**：`execute_query` 返回 **dict** `{success, records, header, statistics, metadata}`，数据在 `rows["records"]`（列表的列表，按 `RETURN` 顺序）。
 - **节点**（`graph.node_label` = `GroveChunk`）属性：`biz_id`（`{collection}:{file_id}:{chunk_id}` 唯一键）、`text`、`file_id` / `file_name` / `page_label`（引文元数据）、`collection`（= `graph_name`）。
 - **实体图（可选，`graph.schema_version = "grove-graph-2"`）**：`obie_enabled=true` 且本体存在的库，索引/回填后会额外写入
-  `:GroveEntity`（`biz_id = {collection}:entity:{ontology_class}:{归一化 name}`，属性 `name` / `ontology_class` / `collection`）、
+  `:GroveEntity`（`biz_id = {collection}:entity:{ontology_class}:{归一化 name}`——strip/去首尾引号与标点/压缩空白/去尾部「的」/ASCII 小写，
+  属性 `name` / `ontology_class` / `collection`）、
   `(GroveChunk)-[:MENTION]->(GroveEntity)` 边，以及本体谓词关系边 `(GroveEntity)-[:<谓词安全名>]->(GroveEntity)`
   （边带 `collection` + `file_id` + `chunk_biz_id` + `predicate`）。`graph.node_label` 与 `graph.node_count` 仍指
   `GroveChunk` 节点；其余库（含未启用 OBIE 的 kb）仍是 `grove-chunk-1`，图里只有 `GroveChunk`、无关系边。

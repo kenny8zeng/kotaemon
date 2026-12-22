@@ -92,6 +92,11 @@ def test_build_prompt_injects_ontology_block_and_chunk():
     assert block in prompt
     assert "退货需在 30 天内提出。" in prompt
     assert "entity.label 必须逐字等于" in prompt
+    # A5: entity names must be short canonical noun phrases, with examples.
+    assert "简洁规范的名词短语" in prompt
+    assert "≤20 字" in prompt
+    assert "12 元基础运费" in prompt
+    assert "七天无理由退货" in prompt
 
 
 def test_parse_extraction_response_accepts_fences_prose_and_raw_newlines():
@@ -345,6 +350,11 @@ class FakeGraphStore:
 def test_normalize_name_and_biz_id():
     assert normalize_entity_name("  退货   条款  ") == "退货 条款"
     assert normalize_entity_name("  Return  Policy ") == "return policy"
+    # A5: quotes/book-title marks, edge punctuation and a trailing 的 are dropped.
+    assert normalize_entity_name("“七天无理由退货”。") == "七天无理由退货"
+    assert normalize_entity_name("《退货政策》") == "退货政策"
+    assert normalize_entity_name(" 整车的 ") == "整车"
+    assert normalize_entity_name("Soleil01 美国认证") == "soleil01 美国认证"
     assert (
         entity_biz_id("kh_index_2", "Policy", " Return  Policy ")
         == "kh_index_2:entity:Policy:return policy"
@@ -409,6 +419,26 @@ def test_write_chunk_merges_idempotently_and_dedupes_rows():
     assert relation_rows[0]["collection"] == "kh_index_2"
     assert relation_rows[0]["file_id"] == "f1"
     assert relation_rows[0]["chunk_biz_id"] == "kh_index_2:f1:chunk-1"
+
+
+def test_write_chunk_merges_entity_names_that_normalize_to_same_biz_id():
+    store = FakeGraphStore()
+    writer = ObieGraphWriter("kh_index_3", store=store)
+    entities = [
+        {"name": "“UL 2272”", "ontology_class": "Certification"},
+        {"name": "UL  2272。", "ontology_class": "Certification"},
+        {"name": "UL 2272", "ontology_class": "SpecParameter"},
+    ]
+    result = writer.write_chunk("f1", "kh_index_3:f1:c1", entities, [])
+
+    assert result == {"entities": 2, "mentions": 2, "relations": 0}
+    rows = store.calls[0][1]["rows"]
+    assert {row["biz_id"] for row in rows} == {
+        "kh_index_3:entity:Certification:ul 2272",
+        "kh_index_3:entity:SpecParameter:ul 2272",
+    }
+    # The stored display name is the cleaned form, not the quoted/punctuated raw.
+    assert {row["name"] for row in rows} == {"UL 2272"}
 
 
 def test_delete_file_extraction_cleans_mentions_relations_and_orphans():
@@ -821,12 +851,92 @@ def test_backfill_script_dry_run_counts_chunks_and_gates_obie_enabled(
     assert "obie_enabled=false" in capsys.readouterr().err
 
     config["obie_enabled"] = True
-    assert module.main(["--kb-id", "2", "--dry-run"]) == 0
+    # --rebuild must not wipe anything on a dry run.
+    assert module.main(["--kb-id", "2", "--dry-run", "--rebuild"]) == 0
     out = capsys.readouterr().out
     assert "2 chunk(s), 2 file(s)" in out
     assert "将处理 2 个 chunk" in out
     # dry-run never talks to the model or writes to the graph.
     assert store.calls == []
+
+
+def test_backfill_script_rebuild_clears_collection_before_extracting(
+    monkeypatch, capsys
+):
+    import importlib.util
+    from pathlib import Path
+
+    from ktem.index.file.semantica import pipelines
+    from ktem.index.file.semantica.obie import extractor as obie_extractor
+    from ktem.index.file.semantica.obie import runner as obie_runner
+    from ktem.index.file.semantica.obie.writer import DELETE_COLLECTION_ENTITIES_QUERY
+
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "obie_extract_kb.py"
+    spec = importlib.util.spec_from_file_location(
+        "obie_extract_kb_rebuild", script_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    from ktem.api import index_store
+
+    config = {
+        "obie_enabled": True,
+        "obie_ontology": json.dumps(ONTOLOGY, ensure_ascii=False),
+    }
+    monkeypatch.setattr(
+        index_store,
+        "load_index_row",
+        lambda kb_id: SimpleNamespace(kb_id=kb_id, config=config),
+    )
+
+    class _RebuildClient:
+        prompt_tokens = 10
+        completion_tokens = 5
+        calls = 1
+
+        def extract_json(self, prompt):
+            return {
+                "entities": [{"text": "退货条款", "label": "Policy"}],
+                "relations": [],
+            }
+
+    store = FakeGraphStore()
+    base_execute = store.execute_query
+
+    def _execute(query, params=None):
+        if "RETURN n.biz_id, n.text, n.file_id, n.file_name" in query:
+            return {"records": [["kh_index_2:f1:c1", "退货需在 30 天内提出。", "f1", "a.md"]]}
+        return base_execute(query, params)
+
+    store.execute_query = _execute
+    monkeypatch.setattr(pipelines, "_get_graph_store", lambda name: store)
+    monkeypatch.setattr(obie_runner, "ObiChatClient", lambda cfg: _RebuildClient())
+
+    # A missing model config must fail before anything is wiped.
+    monkeypatch.setattr(obie_extractor, "obi_model_config", lambda: None)
+    monkeypatch.setattr(obie_runner, "obi_model_config", lambda: None)
+    assert module.main(["--kb-id", "2", "--rebuild"]) == 2
+    assert store.calls == []
+    capsys.readouterr()
+
+    model_config = ObiModelConfig(
+        base_url="http://model.test/v1", api_key="test-key", model="test-model"
+    )
+    monkeypatch.setattr(obie_extractor, "obi_model_config", lambda: model_config)
+    monkeypatch.setattr(obie_runner, "obi_model_config", lambda: model_config)
+    assert module.main(["--kb-id", "2", "--rebuild"]) == 0
+    out = capsys.readouterr().out
+    assert "rebuild: 已清理 1 个 GroveEntity" in out
+    # The collection wipe runs first, before any MERGE of the new extraction.
+    assert store.calls[0] == (DELETE_COLLECTION_ENTITIES_QUERY, {"c": "kh_index_2"})
+    assert any("MERGE (e:GroveEntity" in query for query, _ in store.calls[1:])
+
+    # Without --rebuild the collection is not wiped.
+    store.calls.clear()
+    assert module.main(["--kb-id", "2"]) == 0
+    assert all(query != DELETE_COLLECTION_ENTITIES_QUERY for query, _ in store.calls)
 
 
 def test_descriptor_reports_graph_2_only_when_entity_graph_is_enabled(monkeypatch):
