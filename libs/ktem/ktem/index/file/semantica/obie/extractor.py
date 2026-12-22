@@ -203,7 +203,8 @@ PROMPT_TEMPLATE = """你是知识图谱抽取器。只依据给定文本，按�
 
 ## 输出格式
 {{"entities":[{{"text":"30 个日历日","label":"TimeWindow","confidence":0.9}}],
-  "relations":[{{"subject":"退货条款","predicate":"HAS_RETURN_WINDOW","object":"30 个日历日","confidence":0.9}}]}}
+  "relations":[{{"subject":"退货条款","predicate":"HAS_RETURN_WINDOW",
+                 "object":"30 个日历日","confidence":0.9}}]}}
 
 ## 待抽取文本
 {chunk}
@@ -325,7 +326,9 @@ class ObiChatClient:
     ):
         self.base_url = config.base_url.rstrip("/")
         self.model = config.model
-        self._timeout = timeout if timeout is not None else obie_request_timeout_seconds()
+        self._timeout = (
+            timeout if timeout is not None else obie_request_timeout_seconds()
+        )
         self._retries = max(0, int(retries))
         self._retry_delay = retry_delay
         self.prompt_tokens = 0

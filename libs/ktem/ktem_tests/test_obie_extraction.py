@@ -13,7 +13,6 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-
 from ktem.index.file.semantica.obie.extractor import (
     ObiChatClient,
     ObiExtractionError,
@@ -125,9 +124,7 @@ def test_parse_extraction_response_accepts_fences_prose_and_raw_newlines():
             {"subject": "退货条款", "predicate": "hasTimeWindow", "object": "30 天"}
         ]
 
-    with_newline = (
-        '{"entities":[{"text":"第一行\n第二行","label":"Policy"}],"relations":[]}'
-    )
+    with_newline = '{"entities":[{"text":"第一行\n第二行","label":"Policy"}],"relations":[]}'
     parsed = parse_extraction_response(with_newline)
     assert parsed is not None
     assert parsed["entities"][0]["text"] == "第一行\n第二行"
@@ -406,9 +403,7 @@ def test_write_chunk_merges_idempotently_and_dedupes_rows():
         "kh_index_2:entity:TimeWindow:30 天",
     }
     mention_rows = store.calls[1][1]["rows"]
-    assert {row["chunk_biz_id"] for row in mention_rows} == {
-        "kh_index_2:f1:chunk-1"
-    }
+    assert {row["chunk_biz_id"] for row in mention_rows} == {"kh_index_2:f1:chunk-1"}
     relation_rows = store.calls[2][1]["rows"]
     assert len(relation_rows) == 1
     assert relation_rows[0]["collection"] == "kh_index_2"

@@ -159,7 +159,9 @@ def run_extraction(
     concurrency = max(1, obie_concurrency())
 
     validated_results: list[tuple[ObieChunk, ValidatedExtraction]] = []
-    with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="grove-obie") as pool:
+    with ThreadPoolExecutor(
+        max_workers=concurrency, thread_name_prefix="grove-obie"
+    ) as pool:
         cursor = 0
         while cursor < len(work):
             if time.monotonic() >= deadline:
@@ -167,13 +169,17 @@ def run_extraction(
                 stats.chunks_skipped += remaining
                 logger.warning(
                     "OBIE run timeout reached after %d chunks; %d chunk(s) skipped",
-                    stats.chunks, remaining,
+                    stats.chunks,
+                    remaining,
                 )
                 break
             batch = work[cursor : cursor + concurrency]
             cursor += len(batch)
             futures = [
-                (chunk, pool.submit(_extract_one, client, ontology_block, schema, chunk))
+                (
+                    chunk,
+                    pool.submit(_extract_one, client, ontology_block, schema, chunk),
+                )
                 for chunk in batch
             ]
             for chunk, future in futures:
@@ -183,14 +189,17 @@ def run_extraction(
                     stats.chunks_failed += 1
                     logger.warning(
                         "OBIE chunk %s extraction failed: %s",
-                        chunk.chunk_biz_id, exc,
+                        chunk.chunk_biz_id,
+                        exc,
                     )
                     continue
-                except Exception as exc:  # noqa: BLE001 - one chunk must not kill the run
+                except Exception as exc:  # noqa: BLE001 - keep the run alive
                     stats.chunks_failed += 1
                     logger.warning(
                         "OBIE chunk %s extraction failed: %s: %s",
-                        chunk.chunk_biz_id, type(exc).__name__, exc,
+                        chunk.chunk_biz_id,
+                        type(exc).__name__,
+                        exc,
                     )
                     continue
                 validated_results.append((chunk, validated))
@@ -214,9 +223,7 @@ def run_extraction(
                 try:
                     writer.delete_file_extraction(file_id)
                 except Exception as exc:  # noqa: BLE001 - graph write is best-effort
-                    logger.warning(
-                        "OBIE reset failed for file %s: %s", file_id, exc
-                    )
+                    logger.warning("OBIE reset failed for file %s: %s", file_id, exc)
         for chunk, validated in validated_results:
             entity_rows = [
                 {"name": entity.text, "ontology_class": entity.label}
@@ -241,7 +248,9 @@ def run_extraction(
                 stats.write_errors += 1
                 logger.warning(
                     "OBIE write failed for chunk %s: %s: %s",
-                    chunk.chunk_biz_id, type(exc).__name__, exc,
+                    chunk.chunk_biz_id,
+                    type(exc).__name__,
+                    exc,
                 )
         if cleanup_orphans:
             try:

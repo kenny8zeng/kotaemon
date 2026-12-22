@@ -58,7 +58,8 @@ def merge_relations_query(relationship_type: str) -> str:
 UNWIND $rows AS row
 MATCH (s:{ENTITY_LABEL} {{biz_id: row.subject_biz_id}})
 MATCH (o:{ENTITY_LABEL} {{biz_id: row.object_biz_id}})
-MERGE (s)-[r:`{relationship_type}` {{collection: row.collection, file_id: row.file_id}}]->(o)
+MERGE (s)-[r:`{relationship_type}` {{collection: row.collection,
+                                 file_id: row.file_id}}]->(o)
 ON CREATE SET r.predicate = row.predicate, r.chunk_biz_id = row.chunk_biz_id,
               r.confidence = row.confidence
 ON MATCH SET r.predicate = row.predicate, r.chunk_biz_id = row.chunk_biz_id,
@@ -258,9 +259,7 @@ class ObieGraphWriter:
 
     def delete_orphan_entities(self) -> int:
         """Delete entity nodes of this collection with no MENTION left."""
-        result = self._execute(
-            FIND_ORPHAN_ENTITIES_QUERY, {"c": self.collection}
-        )
+        result = self._execute(FIND_ORPHAN_ENTITIES_QUERY, {"c": self.collection})
         deleted = 0
         for record in _records(result):
             if not record or not record[0]:

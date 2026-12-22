@@ -131,9 +131,7 @@ def reject_reason(schema, relation) -> str | None:
     if relation.object.label not in schema.concepts:
         return f"宾语类型 {relation.object.label} 不在本体"
     if pred.domain and relation.subject.label not in pred.domain:
-        return (
-            f"domain 违规：{relation.subject.label} 不属于 {sorted(pred.domain)}"
-        )
+        return f"domain 违规：{relation.subject.label} 不属于 {sorted(pred.domain)}"
     if pred.range and relation.object.label not in pred.range:
         return f"range 违规：{relation.object.label} 不属于 {sorted(pred.range)}"
     return None
@@ -147,7 +145,9 @@ def validate_extraction(
 ) -> ValidatedExtraction:
     """Gate one chunk's raw extraction against the ontology schema."""
     _, _, SchemaValidator = _semantica()
-    entities, relations, unresolved = to_objects(raw_entities, raw_relations, chunk_text)
+    entities, relations, unresolved = to_objects(
+        raw_entities, raw_relations, chunk_text
+    )
     validator = SchemaValidator(schema)
 
     entity_result = validator.validate_entities(entities)
@@ -192,8 +192,7 @@ def validate_extraction(
         "relations_raw": len(raw_relations),
         "relations_resolved": len(relations),
         "relations_kept": len(kept_relations),
-        "relations_rejected": len(relations) - len(kept_relations)
-        + len(unresolved),
+        "relations_rejected": len(relations) - len(kept_relations) + len(unresolved),
         "rejected_total": len(rejected),
     }
     return ValidatedExtraction(

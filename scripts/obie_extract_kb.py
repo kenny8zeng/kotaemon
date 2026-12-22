@@ -38,9 +38,7 @@ RETURN n.biz_id, n.text, n.file_id, n.file_name
 """
 
 GRAPH_SUMMARY_QUERIES = {
-    "entities": (
-        "MATCH (e:GroveEntity) WHERE e.collection = $c RETURN count(e)"
-    ),
+    "entities": ("MATCH (e:GroveEntity) WHERE e.collection = $c RETURN count(e)"),
     "mentions": (
         "MATCH (c:GroveChunk)-[m:MENTION]->(e:GroveEntity) "
         "WHERE m.collection = $c RETURN count(m)"
@@ -53,9 +51,7 @@ GRAPH_SUMMARY_QUERIES = {
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="按本体回填一个知识库的实体/关系图（OBIE）"
-    )
+    parser = argparse.ArgumentParser(description="按本体回填一个知识库的实体/关系图（OBIE）")
     parser.add_argument("--kb-id", required=True, type=int, help="知识库 id（如 2）")
     parser.add_argument(
         "--dry-run",
@@ -174,17 +170,16 @@ def main(argv: list[str] | None = None) -> int:
         chunks.append(ObieChunk(chunk_biz_id=biz_id, text=text, file_id=file_id))
     chunks.sort(key=lambda chunk: (chunk.file_id, chunk.chunk_biz_id))
     files = sorted({chunk.file_id for chunk in chunks if chunk.file_id})
-    print(f"[kb{args.kb_id}] {collection}: {len(chunks)} chunk(s), {len(files)} file(s)")
+    print(
+        f"[kb{args.kb_id}] {collection}: {len(chunks)} chunk(s), {len(files)} file(s)"
+    )
 
     if not chunks:
         print(f"[kb{args.kb_id}] 没有可抽取的 GroveChunk，结束")
         return 0
 
     if args.dry_run:
-        print(
-            f"[dry-run] 将处理 {len(chunks)} 个 chunk（{len(files)} 个文件）；"
-            "不调用模型、不写图"
-        )
+        print(f"[dry-run] 将处理 {len(chunks)} 个 chunk（{len(files)} 个文件）；" "不调用模型、不写图")
         return 0
 
     if obi_model_config() is None:
