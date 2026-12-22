@@ -2602,15 +2602,18 @@ components:
     GraphLeg:
       type: object
       description: |
-        The graph leg coordinates. The graph currently holds one node label
-        (`GroveChunk`): chunk text with `file_id`/`file_name`/`page_label`, so
-        a caller can join graph results back to vector results and to source
-        documents by `file_id`.
+        The graph leg coordinates. `node_label` (`GroveChunk`) always names the
+        chunk mirror: chunk text with `file_id`/`file_name`/`page_label`, so a
+        caller can join graph results back to vector results and to source
+        documents by `file_id`. `node_count` counts those chunk nodes only.
 
-        Entity/relation nodes produced by ontology extraction are **not** part
-        of this contract yet — `node_label` names what exists, and
-        `schema_version` changes when the shape of that label changes. A
-        caller must not assume entity nodes are present.
+        Knowledge bases with ontology extraction enabled (`obie_enabled=true`
+        and an ontology configured) additionally hold `GroveEntity` nodes,
+        `MENTION` edges and ontology predicate edges; they report
+        `schema_version: "grove-graph-2"`, while chunk-only graphs report
+        `"grove-chunk-1"`. A caller must not assume entity nodes are present
+        unless `schema_version` says so, and there is no API endpoint to query
+        them — graph reads are path B only.
       required: [enabled, backend, node_count]
       properties:
         enabled:
@@ -2647,9 +2650,11 @@ components:
         schema_version:
           type: [string, "null"]
           description: |
-            Version of the graph's node/relationship shape. A change means
+            Version of the graph's node/relationship shape. `grove-chunk-1`
+            means only `GroveChunk` nodes; `grove-graph-2` adds `GroveEntity`
+            nodes, `MENTION` edges and ontology predicate edges. A change means
             stored Cypher or traversal assumptions must be revisited.
-          examples: ["grove-chunk-1", null]
+          examples: ["grove-chunk-1", "grove-graph-2", null]
         node_count:
           type: integer
           description: |

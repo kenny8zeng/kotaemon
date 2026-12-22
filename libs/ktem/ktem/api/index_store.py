@@ -47,6 +47,7 @@ __all__ = [
     "SEMANTICA_INDEX_TYPE",
     "GRAPH_NODE_LABEL",
     "GRAPH_SCHEMA_VERSION",
+    "GRAPH_SCHEMA_VERSION_WITH_ENTITIES",
     "IndexRow",
     "TokenRecord",
     "FileRecord",
@@ -106,6 +107,12 @@ GRAPH_NODE_LABEL = "GroveChunk"
 #: change to the node/relationship shape is visible as a descriptor change.
 GRAPH_SCHEMA_VERSION = "grove-chunk-1"
 
+#: Shape version reported when the kb can hold OBIE entities/relations in
+#: addition to the chunk mirror (``obie_enabled`` and an ontology configured):
+#: additive ``GroveEntity`` nodes, ``MENTION`` edges and ontology predicate
+#: edges. Chunk-node-only graphs keep ``GRAPH_SCHEMA_VERSION``.
+GRAPH_SCHEMA_VERSION_WITH_ENTITIES = "grove-graph-2"
+
 #: Operator-supplied config keys this API reads. They belong to the index row
 #: because the API has no write path of its own; the indexing tool and the
 #: operator set them (see README.grove.md, "API 服务").
@@ -118,6 +125,8 @@ CONFIG_KB_VERSION = "grove_kb_version"
 CONFIG_EMBEDDING = "grove_embedding"
 CONFIG_ONTOLOGY_UPDATED_AT = "obie_ontology_updated_at"
 CONFIG_ONTOLOGY = "obie_ontology"
+#: Per-kb OBIE switch (admin setting); extraction also needs an ontology.
+CONFIG_OBIE_ENABLED = "obie_enabled"
 #: Ontology history added in v2: a JSON array of version records (oldest
 #: first) plus the id of the version currently in force. ``obie_ontology``
 #: keeps mirroring the current version so the console and extraction keep

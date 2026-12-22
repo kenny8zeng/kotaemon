@@ -207,6 +207,8 @@ class SemanticaFileIndex(FileIndex):
         # disable the kotaemon vectorstore for this kind of Index
         obj.VS = None
         obj.collection_name = collection_name_for(self.id)
+        obj.obie_enabled = bool(self.config.get("obie_enabled", False))
+        obj.obie_ontology = self.config.get("obie_ontology") or ""
 
         return obj
 

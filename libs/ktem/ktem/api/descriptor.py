@@ -44,6 +44,7 @@ from .index_store import (
     CONFIG_DESCRIPTION,
     CONFIG_EMBEDDING,
     CONFIG_KB_VERSION,
+    CONFIG_OBIE_ENABLED,
     CONFIG_PROVISIONING,
     CONFIG_PROVISIONING_REASON,
     CONFIG_PROVISIONING_RETRY_AFTER,
@@ -53,6 +54,7 @@ from .index_store import (
     CONFIG_UPDATED_AT,
     GRAPH_NODE_LABEL,
     GRAPH_SCHEMA_VERSION,
+    GRAPH_SCHEMA_VERSION_WITH_ENTITIES,
     IndexRow,
     VectorLegFacts,
     current_ontology_version,
@@ -630,6 +632,17 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
         and vectors.backend == "qdrant"
     )
     graph_enabled = graph_node_count is not None and graph_node_count > 0
+    # Entity/relation extraction is an additive graph capability: the graph
+    # reports the richer shape only when this kb has both the switch and an
+    # ontology; chunk-only kbs (including kb3/4/5) keep the old version.
+    entity_graph_capable = bool(row.config.get(CONFIG_OBIE_ENABLED)) and (
+        ontology_raw is not None
+    )
+    graph_schema_version = (
+        GRAPH_SCHEMA_VERSION_WITH_ENTITIES
+        if entity_graph_capable
+        else GRAPH_SCHEMA_VERSION
+    )
 
     granted_legs: list[str] = []
     if settings.allow_direct_access:
@@ -706,7 +719,7 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
             ),
             "graph_name": graph_name if graph_enabled else None,
             "node_label": GRAPH_NODE_LABEL if graph_enabled else None,
-            "schema_version": GRAPH_SCHEMA_VERSION if graph_enabled else None,
+            "schema_version": graph_schema_version if graph_enabled else None,
             "node_count": graph_node_count or 0,
         },
         "ontology": ontology_block,

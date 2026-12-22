@@ -15,8 +15,8 @@ Grove 是**通用本体知识库中间件**：外壳沿用 kotaemon（文件管�
 | 能力                     | 说明                                                                                                                                                  |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 文档索引与检索           | 中文向量召回（本地 bge-small-zh 或 OpenAI 兼容 API）+ 重排 + 引文元数据                                                                               |
-| 图谱腿                   | 每个 chunk 一个 `GroveChunk` 节点写 FalkorDB，幂等 MERGE，随文件删除同步清理                                                                          |
-| **本体驱动抽取（OBIE）** | 业务场景说明 → 生成 OWL 本体（可人工改）→ 按本体约束抽取实体与关系，不符合 domain/range 的被拒                                                        |
+| 图谱腿                   | 每个 chunk 一个 `GroveChunk` 节点写 FalkorDB，幂等 MERGE，随文件删除同步清理；启用 OBIE 后同图追加 `GroveEntity` / `MENTION` / 谓词关系边             |
+| **本体驱动抽取（OBIE）** | 业务场景说明 → 生成 OWL 本体（可人工改）→ 按本体约束抽取实体与关系写入图（不符合 domain/range 的被拒，后台执行不阻塞索引）                            |
 | **知识库即服务 API**     | v2 读写契约（21 个 operation）：token 管理、知识库/文档管理、本体读写、描述对象、检索、问答；应用侧可走 API，也可凭描述对象的坐标直连 Qdrant/FalkorDB |
 | 隔离                     | 索引级 + 行级（private）隔离；每索引独立 collection 与图                                                                                              |
 
@@ -356,6 +356,43 @@ source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index_
 不符合本体的抽取会被拒（domain/range 违规、未知谓词），拒绝原因可读。
 实测：13 篇真实文档 → 实体 236 条全过本体、关系 114 条过滤 7%、成本约 ¥0.04。
 
+**执行链路与图形态**
+
+- 开关是每个库的 `config.obie_enabled`（默认 false）+ `config.obie_ontology`（JSON）。两者齐备才生效；
+  关库保持原行为——只写 `GroveChunk`，图里不出现实体。
+- 索引写腿完成后由后台线程逐 chunk 抽取（`semantica/obie/runner.py`），`GroveChunk` 结构与写入完全不动。
+  Prompt 注入本体词表与 domain/range；`SchemaValidator` 确定性门禁；失败只记日志，不影响向量检索与索引状态。
+- 节点 `:GroveEntity`：`biz_id = {collection}:entity:{ontology_class}:{归一化 name}`（strip/小写/压缩空白，中文保持原样），
+  属性 `name` / `ontology_class` / `collection`，MERGE 幂等。
+- 边 `:MENTION`：`(GroveChunk)-[:MENTION]->(GroveEntity)`；本体谓词关系边：
+  `(GroveEntity)-[:<谓词安全名>]->(GroveEntity)`，带 `collection` + `file_id`（及 `chunk_biz_id` / `predicate`）
+  以支持按文件清理、重抽幂等。
+- 清理：删文件/删库路径同步清 `MENTION`、该 `file_id` 的关系边以及「无任何 MENTION 指向」的孤儿实体。
+- 观测：每次抽取发结构化事件 `obie.complete`（`collection, file_id, chunks, entities, relations, rejected, tokens, ms`）；
+  另有护栏 `GROVE_OBIE_MAX_CHUNKS` / `GROVE_OBIE_RUN_TIMEOUT` / `GROVE_OBIE_TIMEOUT` / `GROVE_OBIE_CONCURRENCY`。
+- 描述对象：`obie_enabled=true` 且本体存在的库，`graph.schema_version` 报 `grove-graph-2`
+  （`node_label` 仍为 `GroveChunk`，`node_count` 仍只数 `GroveChunk`）；其余库仍 `grove-chunk-1`。
+- 模型配置默认复用 `GROVE_CHAT_*`，可用 `GROVE_OBIE_API_BASE` / `GROVE_OBIE_API_KEY` / `GROVE_OBIE_MODEL` 覆盖。
+
+**已有文档回填**（例如试点库 kb2；`--dry-run` 先看 chunk 数，`--force` 忽略 `obie_enabled=false`）：
+
+```bash
+python scripts/obie_extract_kb.py --kb-id 2 --dry-run
+python scripts/obie_extract_kb.py --kb-id 2
+```
+
+直连图查询（路径 B，只读）示例：
+
+```cypher
+MATCH (e:GroveEntity) WHERE e.collection = $collection
+RETURN e.biz_id, e.name, e.ontology_class LIMIT 10
+MATCH (c:GroveChunk)-[:MENTION]->(e:GroveEntity)
+WHERE c.file_id = $file_id RETURN c.text, e.name, e.ontology_class LIMIT 10
+MATCH (a:GroveEntity)-[r]->(b:GroveEntity)
+WHERE r.collection = $collection AND r.file_id = $file_id
+RETURN a.name, type(r), r.predicate, b.name LIMIT 10
+```
+
 API v2 可通过 `PUT /kbs/{kb_id}/ontology`（admin，JSON `OntologyDocument`）把整份本体作为
 新版本导入（`source: "imported"`）；旧版本保留可读。它只改定义，不触发已索引文档的重新抽取
 （重抽仍是操作员重建动作，不在契约内）。
@@ -416,8 +453,9 @@ export KH_GROVE_EMBEDDING_MODEL=...
   漂移 ±1/文件（上游既有行为）；对账断言按「当轮图==当轮 chunk 精确相等 + 跨轮 <2×」设计。
 - **评测样本小**：reranker 质量结论基于 15 条锚点查询（hit@1 0.733 = 11/15 档）；
   扩查询集后需复跑。
-- **本体抽取未接入索引流水线**：设置页生成的本体已可保存，但「开启抽取」后的执行链路
-  尚未接到 `SemanticaIndexingPipeline`。
+- **OBIE 抽取是后台 best-effort**：索引/上传响应不等待抽取完成（`obie.complete` 事件里的 `skipped`/`failed`
+  可看出被护栏截断或失败的 chunk）；本体演进后需用 `scripts/obie_extract_kb.py --force` 重抽回填。
+- **实体去重仅按 biz_id 归一**：同名同类的跨 chunk 实体合为一个节点；不做跨类/相似度合并（留待后续）。
 
 ## 目录导航
 

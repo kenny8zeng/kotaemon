@@ -52,6 +52,8 @@ from .api_models import (
     rerank_api_config,
 )
 from .logging import log_event, new_request_id
+from .obie.extractor import obi_model_config
+from .obie.runner import ObieChunk, run_extraction
 from .reranker_assets import (
     SEMANTICA_RERANKER_MODEL,
     SEMANTICA_RERANKER_ONNX_FILENAME,
@@ -511,6 +513,31 @@ def _evict_vector_store(collection_name: str) -> None:
                 _semantica_verified_stores.discard(key)
 
 
+def _delete_obie_for_files(
+    collection_name: str, file_ids: list[str], store: Any
+) -> None:
+    """Best-effort removal of a file's OBIE edges and orphaned entities.
+
+    Chunk nodes are deleted first (DETACH DELETE drops their MENTION edges);
+    this removes the file's entity-relation edges and any GroveEntity left
+    without a MENTION in this collection. Failures are logged, never raised:
+    graph cleanup must not block file deletion.
+    """
+    from .obie.writer import ObieGraphWriter
+
+    writer = ObieGraphWriter(collection_name, store=store)
+    for file_id in sorted(set(file_ids)):
+        try:
+            writer.delete_file_extraction(file_id)
+        except Exception as exc:  # noqa: BLE001 - entity cleanup is best-effort
+            logger.warning(
+                "OBIE entity cleanup skipped for %s file %s: %s",
+                collection_name,
+                file_id,
+                exc,
+            )
+
+
 def _delete_graph_nodes_for_files(
     collection_name: str, file_ids: list[str]
 ) -> dict[str, int]:
@@ -518,6 +545,8 @@ def _delete_graph_nodes_for_files(
 
     Uses execute_query with RETURN count (never ``delete_node``: it succeeds
     silently on missing ids, P2a probe c) so the caller can verify the count.
+    Also removes the file's OBIE extraction (MENTION/relation edges and orphan
+    entities) through the same graph store.
     """
     store = _get_graph_store(collection_name)
     counts: dict[str, int] = {}
@@ -527,6 +556,7 @@ def _delete_graph_nodes_for_files(
         )
         records = result.get("records") or []
         counts[file_id] = int(records[0][0]) if records else 0
+    _delete_obie_for_files(collection_name, file_ids, store)
     return counts
 
 
@@ -545,6 +575,16 @@ def _delete_collection_graph(collection_name: str) -> int:
     )
     records = result.get("records") or []
     deleted = int(records[0][0]) if records else 0
+    try:
+        from .obie.writer import ObieGraphWriter
+
+        ObieGraphWriter(collection_name, store=store).delete_collection_extraction()
+    except Exception as exc:  # noqa: BLE001 - shell removal below still applies
+        logger.warning(
+            "OBIE entity cleanup skipped for collection %s: %s",
+            collection_name,
+            exc,
+        )
     backend = getattr(store, "_store_backend", None)
     if backend is not None and hasattr(backend, "delete_graph"):
         try:
@@ -894,6 +934,10 @@ class SemanticaIndexPipeline(IndexPipeline):
 
     collection_name: str = "default"
     semantica_url: str = ""
+    # OBIE is per-kb config (admin settings); both default to off so a kb
+    # without an ontology keeps exactly the old indexing behaviour.
+    obie_enabled: bool = False
+    obie_ontology: Any = ""
 
     def _chunk_node_id(self, file_id: str, chunk_id: str) -> str:
         """Unique graph node business key (biz_id) for one chunk."""
@@ -937,13 +981,56 @@ class SemanticaIndexPipeline(IndexPipeline):
                 f"({exc}); vector leg remains usable"
             )
 
+    def _start_obie_extraction(self, file_id: str, chunks) -> bool:
+        """Kick off ontology-gated entity extraction in a background thread.
+
+        Off unless the kb config enabled OBIE and carries an ontology. The
+        thread is best-effort: failures are logged and never touch the vector
+        leg or the indexing result. Returns whether a run was started.
+        """
+        if not self.obie_enabled or not self.obie_ontology or not chunks:
+            return False
+        if obi_model_config() is None:
+            logger.warning(
+                "OBIE is enabled for %s but GROVE_OBIE_*/GROVE_CHAT_* model "
+                "configuration is incomplete; skipping file %s",
+                self.collection_name,
+                file_id,
+            )
+            return False
+
+        obie_chunks = [
+            ObieChunk(
+                chunk_biz_id=self._chunk_node_id(file_id, chunk.doc_id),
+                text=chunk.text,
+                file_id=file_id,
+            )
+            for chunk in chunks
+        ]
+        collection = self.collection_name
+        ontology = self.obie_ontology
+
+        def _run() -> None:
+            try:
+                run_extraction(ontology, obie_chunks, collection=collection)
+            except Exception:  # noqa: BLE001 - extraction must not break indexing
+                logger.exception(
+                    "OBIE extraction failed for collection %s file %s",
+                    collection,
+                    file_id,
+                )
+
+        threading.Thread(target=_run, name="grove-obie", daemon=True).start()
+        return True
+
     def handle_chunks_vectorstore(self, chunks, file_id):
         """Replace the kotaemon vectorstore leg with the Semantica vector leg.
 
         Text chunks are embedded with the configured embedder (local
         bge-small-zh by default) into the per-index faiss store and
         bulk-imported as graph nodes. Thumbnail / non-text chunks are out of
-        scope for the PoC (no vector leg for them).
+        scope for the PoC (no vector leg for them). When the kb has OBIE
+        enabled, the same chunks are handed to the background extraction run.
         """
         text_chunks = [
             chunk for chunk in chunks if chunk.metadata.get("type", "text") == "text"
@@ -987,6 +1074,8 @@ class SemanticaIndexPipeline(IndexPipeline):
             ]
             session.add_all(nodes_rows)
             session.commit()
+
+        self._start_obie_extraction(file_id, text_chunks)
 
     def delete_file(self, file_id: str):
         """Delete a file; also clean the Semantica vector and graph legs.
@@ -1059,6 +1148,8 @@ class SemanticaIndexingPipeline(IndexDocumentPipeline):
 
     # collection name for the external semantica store/graph provenance
     collection_name: str = "default"
+    obie_enabled: bool = False
+    obie_ontology: Any = ""
 
     @classmethod
     def get_pipeline(cls, user_settings, index_settings) -> IndexDocumentPipeline:
@@ -1134,6 +1225,8 @@ class SemanticaIndexingPipeline(IndexDocumentPipeline):
         )
         pipeline.collection_name = self.collection_name
         pipeline.semantica_url = get_semantica_url()
+        pipeline.obie_enabled = self.obie_enabled
+        pipeline.obie_ontology = self.obie_ontology
         return pipeline
 
 
