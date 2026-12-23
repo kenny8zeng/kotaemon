@@ -139,14 +139,14 @@ def test_build_spec_contains_the_semantica_console_keys():
         "private",
         "chunk_size",
         "chunk_overlap",
-        "obie_enabled",
+        "graph_retrieval_enabled",
         "obie_business_scenario",
         "obie_ontology_prompt",
         "obie_ontology",
     ]
     assert spec["supported_file_types"] == ".md, .txt"
     assert spec["private"] is False
-    assert spec["obie_enabled"] is False
+    assert spec["graph_retrieval_enabled"] is False
 
 
 def test_validate_index_result_rejects_failed_output():

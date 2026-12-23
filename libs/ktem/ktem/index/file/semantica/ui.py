@@ -13,6 +13,10 @@ and leaves every other index untouched.
 from __future__ import annotations
 
 import gradio as gr
+from ktem.graph_retrieval import (
+    GRAPH_RETRIEVAL_ENABLED,
+    resolve_graph_retrieval_enabled,
+)
 from ktem.index.file.ui import FileIndexPage
 from ktem.settings import SettingItem
 
@@ -21,7 +25,7 @@ from .obie import OntologyError, generate_ontology, validate_ontology
 
 #: Settings owned by this panel. Kept in sync with SemanticaFileIndex.
 OBIE_SETTINGS = (
-    "obie_enabled",
+    GRAPH_RETRIEVAL_ENABLED,
     "obie_business_scenario",
     "obie_ontology_prompt",
     "obie_ontology",
@@ -52,6 +56,9 @@ class SemanticaIndexPage(FileIndexPage):
 
     def _current(self, key: str):
         """Current value: the index config, falling back to the class default."""
+        if key == GRAPH_RETRIEVAL_ENABLED:
+            # Legacy configs only carry obie_enabled; show their effective state.
+            return resolve_graph_retrieval_enabled(self._index.config or {})
         if key in (self._index.config or {}):
             return self._index.config[key]
         return SemanticaFileIndex.get_admin_settings()[key].get("value")
@@ -62,12 +69,16 @@ class SemanticaIndexPage(FileIndexPage):
         with gr.Accordion(label="本体抽取（OBIE）· 管理员", open=False):
             gr.Markdown(
                 "用业务场景说明生成本体，再按本体约束从导入文档中自动抽取实体与关系。"
-                "**默认关闭**；开启后会对已导入文档执行抽取，产生模型调用费用。\n\n"
+                "**默认关闭**。开启后：新导入的文档自动抽取实体/关系写入图谱，"
+                "检索时结合图候选（无候选退基线）；关闭则都不做。"
+                "**已导入资料不自动补图**，回填请运行 `scripts/obie_extract_kb.py`。"
+                "抽取产生模型调用费用。\n\n"
                 "推荐流程：填写业务场景说明 → 生成本体 → 人工审阅修改 → 保存。"
                 "人工确认过的本体通常比重新生成更可靠。"
             )
-            self.obie_enabled = render_setting_item(
-                self._setting_item("obie_enabled"), self._current("obie_enabled")
+            self.graph_retrieval_enabled = render_setting_item(
+                self._setting_item(GRAPH_RETRIEVAL_ENABLED),
+                self._current(GRAPH_RETRIEVAL_ENABLED),
             )
             self.obie_business_scenario = render_setting_item(
                 self._setting_item("obie_business_scenario"),
@@ -129,7 +140,7 @@ class SemanticaIndexPage(FileIndexPage):
             merged = dict(self._index.config or {})
             merged.update(
                 {
-                    "obie_enabled": bool(enabled),
+                    GRAPH_RETRIEVAL_ENABLED: bool(enabled),
                     "obie_business_scenario": self.obie_business_scenario.value,
                     "obie_ontology_prompt": self.obie_ontology_prompt.value,
                     "obie_ontology": ontology_text,
@@ -150,7 +161,7 @@ class SemanticaIndexPage(FileIndexPage):
         """
         if (ontology_text or "").strip():
             issues = validate_ontology(ontology_text)
-            saved = self._save(ontology_text, self.obie_enabled.value)
+            saved = self._save(ontology_text, self.graph_retrieval_enabled.value)
             status = self._format_issues(issues)
             status += "\n\n已有本体，本次只做校验。要重新生成请点「强制重新生成」。"
             return ontology_text, status + (("\n" + saved) if saved else "")
@@ -175,7 +186,7 @@ class SemanticaIndexPage(FileIndexPage):
             status += "\n\n**该本体应能回答的问题：**\n" + "\n".join(
                 f"{i}. {q}" for i, q in enumerate(result.competency_questions, 1)
             )
-        saved = self._save(text, self.obie_enabled.value)
+        saved = self._save(text, self.graph_retrieval_enabled.value)
         if saved:
             status += "\n\n" + saved
         return text, status

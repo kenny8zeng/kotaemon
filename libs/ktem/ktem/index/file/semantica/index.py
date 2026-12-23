@@ -14,6 +14,10 @@ import logging
 import shutil
 from typing import Any
 
+from ktem.graph_retrieval import (
+    GRAPH_RETRIEVAL_ENABLED,
+    resolve_graph_retrieval_enabled,
+)
 from ktem.index.file import FileIndex
 
 from ..base import BaseFileIndexIndexing, BaseFileIndexRetriever
@@ -58,16 +62,22 @@ class SemanticaFileIndex(FileIndex):
         # embedding (fixed local model), the kotaemon pool is not consulted
         admin_settings.pop("embedding")
 
-        # Ontology-based extraction (OBIE). Off by default: turning it on starts
-        # an LLM-backed extraction pass over imported documents, which is a cost
-        # and a behaviour change the operator should opt into.
+        # Graph retrieval switch: on = newly imported documents extract entities
+        # and relations per the ontology AND retrieval uses graph candidates;
+        # off = neither. Existing documents are not backfilled by this switch --
+        # that remains an explicit operator action (scripts/obie_extract_kb.py).
         admin_settings.update(
             {
-                "obie_enabled": {
-                    "name": "启用本体抽取（OBIE）",
+                GRAPH_RETRIEVAL_ENABLED: {
+                    "name": "图检索（导入自动生成图谱并参与检索）",
                     "value": False,
                     "component": "checkbox",
-                    "info": ("开启后，导入的文档会按下面定义的本体自动抽取实体与关系，" "结果写入知识图谱；向量检索不受影响。"),
+                    "info": (
+                        "开=新导入的文档按本体自动抽取实体/关系写入图谱，"
+                        "检索时结合图谱候选（G2 合并，无候选退基线）；"
+                        "关=都不做。已导入资料不自动补图，需回填请运行 "
+                        "scripts/obie_extract_kb.py。"
+                    ),
                 },
                 "obie_business_scenario": {
                     "name": "业务场景说明",
@@ -207,7 +217,7 @@ class SemanticaFileIndex(FileIndex):
         # disable the kotaemon vectorstore for this kind of Index
         obj.VS = None
         obj.collection_name = collection_name_for(self.id)
-        obj.obie_enabled = bool(self.config.get("obie_enabled", False))
+        obj.obie_enabled = resolve_graph_retrieval_enabled(self.config)
         obj.obie_ontology = self.config.get("obie_ontology") or ""
 
         return obj
@@ -221,5 +231,6 @@ class SemanticaFileIndex(FileIndex):
             # disable the kotaemon vectorstore for this kind of Index
             obj.VS = None
             obj.collection_name = collection_name_for(self.id)
+            obj.graph_retrieval_enabled = resolve_graph_retrieval_enabled(self.config)
 
         return retrievers

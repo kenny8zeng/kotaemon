@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from ..graph_retrieval import resolve_graph_retrieval_enabled
 from . import ontology as ontology_serializer
 from .config import GroveApiSettings
 from .errors import GroveError
@@ -44,7 +45,6 @@ from .index_store import (
     CONFIG_DESCRIPTION,
     CONFIG_EMBEDDING,
     CONFIG_KB_VERSION,
-    CONFIG_OBIE_ENABLED,
     CONFIG_PROVISIONING,
     CONFIG_PROVISIONING_REASON,
     CONFIG_PROVISIONING_RETRY_AFTER,
@@ -634,8 +634,9 @@ def build_descriptor(settings: GroveApiSettings, row: IndexRow) -> Descriptor:
     graph_enabled = graph_node_count is not None and graph_node_count > 0
     # Entity/relation extraction is an additive graph capability: the graph
     # reports the richer shape only when this kb has both the switch and an
-    # ontology; chunk-only kbs (including kb3/4/5) keep the old version.
-    entity_graph_capable = bool(row.config.get(CONFIG_OBIE_ENABLED)) and (
+    # ontology; chunk-only kbs (including kb4/kb5) keep the old version. The
+    # switch is graph_retrieval_enabled, with obie_enabled as the legacy alias.
+    entity_graph_capable = resolve_graph_retrieval_enabled(row.config) and (
         ontology_raw is not None
     )
     graph_schema_version = (

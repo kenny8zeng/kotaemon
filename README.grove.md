@@ -12,13 +12,13 @@ Grove 是**通用本体知识库中间件**：外壳沿用 kotaemon（文件管�
 
 ## 能做什么
 
-| 能力                     | 说明                                                                                                                                                  |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 文档索引与检索           | 中文向量召回（本地 bge-small-zh 或 OpenAI 兼容 API）+ 重排 + 引文元数据                                                                               |
-| 图谱腿                   | 每个 chunk 一个 `GroveChunk` 节点写 FalkorDB，幂等 MERGE，随文件删除同步清理；启用 OBIE 后同图追加 `GroveEntity` / `MENTION` / 谓词关系边             |
-| **本体驱动抽取（OBIE）** | 业务场景说明 → 生成 OWL 本体（可人工改）→ 按本体约束抽取实体与关系写入图（不符合 domain/range 的被拒，后台执行不阻塞索引）                            |
-| **知识库即服务 API**     | v2 读写契约（21 个 operation）：token 管理、知识库/文档管理、本体读写、描述对象、检索、问答；应用侧可走 API，也可凭描述对象的坐标直连 Qdrant/FalkorDB |
-| 隔离                     | 索引级 + 行级（private）隔离；每索引独立 collection 与图                                                                                              |
+| 能力                     | 说明                                                                                                                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 文档索引与检索           | 中文向量召回（本地 bge-small-zh 或 OpenAI 兼容 API）+ 重排 + 引文元数据                                                                                                |
+| 图谱腿                   | 每个 chunk 一个 `GroveChunk` 节点写 FalkorDB，幂等 MERGE，随文件删除同步清理；启用图检索（`graph_retrieval_enabled`）后同图追加 `GroveEntity` / `MENTION` / 谓词关系边 |
+| **本体驱动抽取（OBIE）** | 业务场景说明 → 生成 OWL 本体（可人工改）→ 按本体约束抽取实体与关系写入图（不符合 domain/range 的被拒，后台执行不阻塞索引）                                             |
+| **知识库即服务 API**     | v2 读写契约（21 个 operation）：token 管理、知识库/文档管理、本体读写、描述对象、检索、问答；应用侧可走 API，也可凭描述对象的坐标直连 Qdrant/FalkorDB                  |
+| 隔离                     | 索引级 + 行级（private）隔离；每索引独立 collection 与图                                                                                                               |
 
 ## 两种用法
 
@@ -351,15 +351,24 @@ source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index_
 1. 填「业务场景说明」（用日常语言写业务是什么、客户会问什么）；
 2. 点「生成/校验本体」→ 生成 OWL 本体（可自定义 prompt，留空用内置默认）；
 3. 人工审阅修改后保存；已有本体时按钮只校验不覆盖（防误冲人工成果）；
-4. 开启「启用本体抽取」后，导入的文档按本体约束抽取实体与关系，写进图。
+4. 开启「图检索（导入自动生成图谱并参与检索）」后，新导入的文档按本体约束抽取实体与关系写进图，检索时图参与（G2 合并式）。
 
 不符合本体的抽取会被拒（domain/range 违规、未知谓词），拒绝原因可读。
 实测：13 篇真实文档 → 实体 236 条全过本体、关系 114 条过滤 7%、成本约 ¥0.04。
 
+**图检索开关（`config.graph_retrieval_enabled`，bool，默认 false）**
+
+- 设置位置：控制台 Semantica Collection 设置页的「本体抽取（OBIE）· 管理员」面板（也可在 Index config 中直接配 `graph_retrieval_enabled`）。
+  旧键 `config.obie_enabled` 保留为向后兼容别名：新键缺省时回退旧键，所以已配了 `obie_enabled=true` 的库（如 kb2/kb3）自动视为开。
+- **开**：新导入/重索引的文档按本体自动抽取实体/关系写图 + 检索时图参与（G2 合并式：query 词典实体链接 → 1 跳关系邻居 → `MENTION` chunk 的 `file_id` → 扩召回向量结果，仅保留候选文件且满足调用方 `doc_ids` 作用域，再与基线候选按 chunk id 去重合并后走现有 rerank；无候选/图不可达/任何异常退回基线，`/search` 响应契约不变）。
+- **关**：抽取和图检索都不做；检索与旧版完全一致（不读图、不扩召回、不改打分）。
+- **已导入资料不自动补图**：切换开关/保存设置不会扫描旧 chunk；回填只走手动脚本 `scripts/obie_extract_kb.py`。
+- 对检索的影响：默认关闭；开启后仅在链接到实体且候选在作用域内时并入图候选，无候选时退基线，不修改向量检索语义与打分。
+
 **执行链路与图形态**
 
-- 开关是每个库的 `config.obie_enabled`（默认 false）+ `config.obie_ontology`（JSON）。两者齐备才生效；
-  关库保持原行为——只写 `GroveChunk`，图里不出现实体。
+- 开关是每个库的 `config.graph_retrieval_enabled`（默认 false；旧键 `config.obie_enabled` 向后兼容别名）+ `config.obie_ontology`（JSON）。两者齐备才生效；
+  关库保持原行为——只写 `GroveChunk`，图里不出现实体，检索也不读图。
 - 索引写腿完成后由后台线程逐 chunk 抽取（`semantica/obie/runner.py`），`GroveChunk` 结构与写入完全不动。
   Prompt 注入本体词表与 domain/range；`SchemaValidator` 确定性门禁；失败只记日志，不影响向量检索与索引状态。
 - 节点 `:GroveEntity`：`biz_id = {collection}:entity:{ontology_class}:{归一化 name}`（strip/去首尾引号与标点/压缩空白/去尾部「的」/ASCII 小写，中文保持原样），
@@ -372,11 +381,11 @@ source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index_
 - 清理：删文件/删库路径同步清 `MENTION`、该 `file_id` 的关系边以及「无任何 MENTION 指向」的孤儿实体。
 - 观测：每次抽取发结构化事件 `obie.complete`（`collection, file_id, chunks, entities, relations, rejected, tokens, ms`）；
   另有护栏 `GROVE_OBIE_MAX_CHUNKS` / `GROVE_OBIE_RUN_TIMEOUT` / `GROVE_OBIE_TIMEOUT` / `GROVE_OBIE_CONCURRENCY`。
-- 描述对象：`obie_enabled=true` 且本体存在的库，`graph.schema_version` 报 `grove-graph-2`
+- 描述对象：`graph_retrieval_enabled=true`（或旧别名 `obie_enabled=true`）且本体存在的库，`graph.schema_version` 报 `grove-graph-2`
   （`node_label` 仍为 `GroveChunk`，`node_count` 仍只数 `GroveChunk`）；其余库仍 `grove-chunk-1`。
 - 模型配置默认复用 `GROVE_CHAT_*`，可用 `GROVE_OBIE_API_BASE` / `GROVE_OBIE_API_KEY` / `GROVE_OBIE_MODEL` 覆盖。
 
-**已有文档回填**（例如试点库 kb2；`--dry-run` 先看 chunk 数，`--force` 忽略 `obie_enabled=false`，
+**已有文档回填**（例如试点库 kb2；`--dry-run` 先看 chunk 数，`--force` 忽略 `graph_retrieval_enabled=false`（旧键 `obie_enabled=false`），
 `--rebuild` 先清该 collection 的 `GroveEntity`/`MENTION`/关系边再重抽，幂等）：
 
 ```bash
@@ -438,13 +447,13 @@ export KH_GROVE_EMBEDDING_MODEL=...
 
 ## 已知降级清单（相对标准 kotaemon File Collection）
 
-| 降级项                                          | 现状                                                                |
-| ----------------------------------------------- | ------------------------------------------------------------------- |
-| MMR 多样性检索                                  | 不暴露；换芯 collection 上显式 `NotImplementedError`（宁响勿错）    |
-| 缩略图 / 非 text chunk                          | Semantica 腿只索引 text chunk                                       |
-| 表格增强（prioritize_table，裸 Chroma `where`） | 不暴露；换芯 collection 上显式报错                                  |
-| FTS text/hybrid 模式                            | 全文检索档仍由保留的 LanceDB docstore 承担（中文弱，非 Grove 引入） |
-| 图谱读腿不参与检索                              | 图扩展召回实测为负收益（−0.133），图腿用于治理/溯源，不做检索加速   |
+| 降级项                                          | 现状                                                                                                                       |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| MMR 多样性检索                                  | 不暴露；换芯 collection 上显式 `NotImplementedError`（宁响勿错）                                                           |
+| 缩略图 / 非 text chunk                          | Semantica 腿只索引 text chunk                                                                                              |
+| 表格增强（prioritize_table，裸 Chroma `where`） | 不暴露；换芯 collection 上显式报错                                                                                         |
+| FTS text/hybrid 模式                            | 全文检索档仍由保留的 LanceDB docstore 承担（中文弱，非 Grove 引入）                                                        |
+| 图谱读腿不参与检索（默认）                      | 默认关闭，与旧版一致；库开启 `graph_retrieval_enabled` 后为 G2 合并式候选并入（无候选/异常退基线），不改向量打分与响应契约 |
 
 **本体导出**：Semantica 0.7.0 的 `to_owl()` 会在中文本体上把多个类塌缩成同一个 `:Entity`
 并丢失 properties，因此 API 使用 Grove 自写的序列化器（`ktem/api/ontology.py`），

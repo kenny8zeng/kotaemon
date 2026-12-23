@@ -221,12 +221,19 @@ def test_generation_issues_do_not_raise():
 # ---- settings plumbing ----------------------------------------------
 
 
-def test_admin_settings_expose_obie_keys_with_multiline_widgets():
+def test_admin_settings_expose_graph_retrieval_switch_and_obie_keys():
     from ktem.index.file.semantica.index import SemanticaFileIndex
 
     settings = SemanticaFileIndex.get_admin_settings()
 
-    assert settings["obie_enabled"]["value"] is False, "OBIE must default off"
+    switch = settings["graph_retrieval_enabled"]
+    assert switch["value"] is False, "graph retrieval must default off"
+    assert switch["component"] == "checkbox"
+    assert "图检索" in switch["name"]
+    assert "scripts/obie_extract_kb.py" in switch["info"]
+    assert "不自动补图" in switch["info"]
+    # The old key is a backward-compatible alias only; the UI exposes one switch.
+    assert "obie_enabled" not in settings
     for key in ("obie_business_scenario", "obie_ontology_prompt", "obie_ontology"):
         assert settings[key]["component"] == "text"
         assert (

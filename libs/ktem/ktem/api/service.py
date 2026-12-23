@@ -1208,6 +1208,11 @@ class KnowledgeBaseService:
             top_k=options["top_k"],
             use_reranking=options["rerank"],
         )
+        from ..graph_retrieval import resolve_graph_retrieval_enabled
+
+        retriever.graph_retrieval_enabled = resolve_graph_retrieval_enabled(
+            descriptor.index.config
+        )
         vectors = descriptor.vectors
         if vectors is None:
             raise GroveError(

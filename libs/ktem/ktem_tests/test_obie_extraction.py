@@ -976,3 +976,22 @@ def test_descriptor_reports_graph_2_only_when_entity_graph_is_enabled(monkeypatc
         graph_nodes=0,
     )
     assert empty_graph.body["graph"]["schema_version"] is None
+
+    # The new switch key and its legacy alias resolve through the same helper.
+    new_key_on = _build_descriptor(
+        monkeypatch,
+        {
+            "graph_retrieval_enabled": True,
+            "obie_ontology": json.dumps(ONTOLOGY, ensure_ascii=False),
+        },
+    )
+    assert new_key_on.body["graph"]["schema_version"] == "grove-graph-2"
+    new_key_wins = _build_descriptor(
+        monkeypatch,
+        {
+            "graph_retrieval_enabled": False,
+            "obie_enabled": True,
+            "obie_ontology": json.dumps(ONTOLOGY, ensure_ascii=False),
+        },
+    )
+    assert new_key_wins.body["graph"]["schema_version"] == "grove-chunk-1"

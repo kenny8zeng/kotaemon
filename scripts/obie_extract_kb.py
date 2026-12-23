@@ -11,7 +11,7 @@ Usage (inside the deployment container, where the model env is present):
     GB=/app/.venv/bin/python
     $GB scripts/obie_extract_kb.py --kb-id 2 --dry-run
     $GB scripts/obie_extract_kb.py --kb-id 2
-    $GB scripts/obie_extract_kb.py --kb-id 2 --force   # ignore obie_enabled=false
+    $GB scripts/obie_extract_kb.py --kb-id 2 --force   # ignore switch=false
     $GB scripts/obie_extract_kb.py --kb-id 2 --rebuild  # wipe the collection's
                                                         # entities/edges first
 
@@ -63,7 +63,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="忽略 kb config 的 obie_enabled=false（本体仍需存在）",
+        help="忽略 kb config 的 graph_retrieval_enabled=false（旧键 obie_enabled，本体仍需存在）",
     )
     parser.add_argument(
         "--rebuild",
@@ -95,6 +95,11 @@ def main(argv: list[str] | None = None) -> int:
         load_index_row,
         semantica_collection_name,
         stored_ontology,
+    )
+    from ktem.graph_retrieval import (  # type: ignore  # noqa: E402
+        GRAPH_RETRIEVAL_ENABLED,
+        LEGACY_OBIE_ENABLED,
+        resolve_graph_retrieval_enabled,
     )
     from ktem.index.file.semantica.obie.extractor import (  # type: ignore  # noqa: E402
         extraction_schema_from_ontology,
@@ -137,20 +142,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[kb{args.kb_id}] 本体没有任何类，抽取会被全部拦掉", file=sys.stderr)
         return 2
 
-    enabled = bool(config.get("obie_enabled"))
+    enabled = resolve_graph_retrieval_enabled(config)
+    switch_key = (
+        GRAPH_RETRIEVAL_ENABLED
+        if GRAPH_RETRIEVAL_ENABLED in config
+        else LEGACY_OBIE_ENABLED
+    )
     if not enabled and not args.force:
         print(
-            f"[kb{args.kb_id}] obie_enabled=false；加 --force 可忽略该开关回填",
+            f"[kb{args.kb_id}] {switch_key}=false；加 --force 可忽略该开关回填",
             file=sys.stderr,
         )
         return 2
     if not enabled and args.force:
-        print(f"[kb{args.kb_id}] --force 生效：忽略 obie_enabled=false")
+        print(f"[kb{args.kb_id}] --force 生效：忽略 {switch_key}=false")
 
     ontology_name = str(parse_ontology(ontology).get("name") or "<unnamed>")
     print(
         f"[kb{args.kb_id}] ontology={ontology_name}: {len(schema.concepts)} 类 / "
-        f"{len(schema.predicates)} 关系 (obie_enabled={enabled})"
+        f"{len(schema.predicates)} 关系 ({switch_key}={enabled})"
     )
 
     collection = semantica_collection_name(str(args.kb_id))

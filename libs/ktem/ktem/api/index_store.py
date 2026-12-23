@@ -108,7 +108,8 @@ GRAPH_NODE_LABEL = "GroveChunk"
 GRAPH_SCHEMA_VERSION = "grove-chunk-1"
 
 #: Shape version reported when the kb can hold OBIE entities/relations in
-#: addition to the chunk mirror (``obie_enabled`` and an ontology configured):
+#: addition to the chunk mirror (``graph_retrieval_enabled`` or the legacy
+#: ``obie_enabled`` alias, plus an ontology configured):
 #: additive ``GroveEntity`` nodes, ``MENTION`` edges and ontology predicate
 #: edges. Chunk-node-only graphs keep ``GRAPH_SCHEMA_VERSION``.
 GRAPH_SCHEMA_VERSION_WITH_ENTITIES = "grove-graph-2"
@@ -125,7 +126,9 @@ CONFIG_KB_VERSION = "grove_kb_version"
 CONFIG_EMBEDDING = "grove_embedding"
 CONFIG_ONTOLOGY_UPDATED_AT = "obie_ontology_updated_at"
 CONFIG_ONTOLOGY = "obie_ontology"
-#: Per-kb OBIE switch (admin setting); extraction also needs an ontology.
+#: Per-kb graph retrieval switch (admin setting); extraction also needs an
+#: ontology. ``graph_retrieval_enabled`` wins; the legacy key is still read as
+#: a backward-compatible alias via ``ktem.graph_retrieval``.
 CONFIG_OBIE_ENABLED = "obie_enabled"
 #: Ontology history added in v2: a JSON array of version records (oldest
 #: first) plus the id of the version currently in force. ``obie_ontology``

@@ -93,7 +93,7 @@ curl -s -X POST "$GROVE_API_BASE/kbs/2/search" -H "Authorization: Bearer $GROVE_
 - **`version` 是计数器**：描述内容变了才 +1（`etag` 由它派生）；`state = deleting` 时描述对象仍回 `200`，拆除完成才 `404`。缓存描述对象并分钟级轮询；`/search`、`/chat` 的 `kb_version` 与缓存 `version` 不一致时立刻重拉。
 - **`ETag` + `If-None-Match`**：没变回 `304`（一次往返、无 body）。条件写：`PATCH` 带 `expected_version`、`PUT ontology` 带 `If-Match`，不符 → `409 kb_version_stale`；重拉后重试一次。
 - **物理坐标不能由 `kb_id` 推导**：`vectors.collection`、`graph.graph_name` 照抄描述对象；向量后端是部署级单选（全站所有 kb 同一个）；`vectors` 可为 `null`。
-- **`graph.schema_version`**：`grove-chunk-1` = 图里只有 `GroveChunk` 节点；`grove-graph-2` = 该库 `obie_enabled=true` 且配置了本体，图里额外可能有 `GroveEntity` / `MENTION` / 谓词关系边（`graph.node_label` 与 `node_count` 仍只指 `GroveChunk`）。判断实体图能力看 `schema_version`，不要假定所有库都有。
+- **`graph.schema_version`**：`grove-chunk-1` = 图里只有 `GroveChunk` 节点；`grove-graph-2` = 该库 `graph_retrieval_enabled=true`（旧键 `obie_enabled=true` 仍作为向后兼容别名）且配置了本体，图里额外可能有 `GroveEntity` / `MENTION` / 谓词关系边（`graph.node_label` 与 `node_count` 仍只指 `GroveChunk`）。判断实体图能力看 `schema_version`，不要假定所有库都有。
 
 ## 7. 异步协议、幂等与冲突
 
@@ -141,7 +141,7 @@ curl -s -X POST "$GROVE_API_BASE/kbs/2/search" -H "Authorization: Bearer $GROVE_
 - **`PUT ontology` 后没看到文档被重抽**：预期行为——只写入新版本定义（`source: "imported"`），不触发重新抽取；重抽是操作员的重建动作，不在契约内。
 - **`format=turtle` 不会 406**：`turtle`/`json` 总是可用；`rdfxml`/`json-ld` 在 rdflib 缺失时不可用（请求回 406，`code` 仍是 `invalid_request`）。选格式前看 `ontology.formats`。
 - **显式拒绝、不静默降级**：`include.vectors=true`（服务不回向量）、`filters.metadata`、未知字段、`mode` 不在 `retrieval.modes` 内 → `400`；超 `GROVE_MAX_UPLOAD_BYTES`（默认 50 MiB）→ `413 payload_too_large`；类型不在 loader 白名单 → `415 unsupported_media_type`（均在落盘/落库前拒绝）。
-- **不能做什么**（别按它设计）：没有触发重建/重抽端点；没有实体/关系查询接口（启用 OBIE 的库图里会有 `GroveEntity` / `MENTION` / 谓词边，只能按路径 B 只读直连图查询，且不要把实体当作所有库都有）；无 Webhook/配额/用量；无服务端多轮会话；无上传去重 / `Idempotency-Key`；一个部署对应一个客户（不做每部署多租户，token 只能在部署内收窄）。
+- **不能做什么**（别按它设计）：没有触发重建/重抽端点；没有实体/关系查询接口（开启图检索的库图里会有 `GroveEntity` / `MENTION` / 谓词边，只能按路径 B 只读直连图查询，且不要把实体当作所有库都有）；无 Webhook/配额/用量；无服务端多轮会话；无上传去重 / `Idempotency-Key`；一个部署对应一个客户（不做每部署多租户，token 只能在部署内收窄）。
 - **把 `/kbs` 打到控制台域名**：404。客户端只认 API 入口。
 
 ## 10. 兼容与版本承诺
@@ -234,7 +234,7 @@ rows = g.execute_query(
 )
 for file_id, page_label, text in rows["records"]:
     print(file_id, page_label, text[:40])
-# 启用 OBIE 的库（graph.schema_version == "grove-graph-2"）还会有实体与关系：
+# 启用图检索的库（graph.schema_version == "grove-graph-2"）还会有实体与关系：
 entities = g.execute_query(
     "MATCH (e:GroveEntity) WHERE e.collection = $c "
     "RETURN e.name, e.ontology_class LIMIT 5",
@@ -250,16 +250,18 @@ g.close()
 
 - **返回值**：`execute_query` 返回 **dict** `{success, records, header, statistics, metadata}`，数据在 `rows["records"]`（列表的列表，按 `RETURN` 顺序）。
 - **节点**（`graph.node_label` = `GroveChunk`）属性：`biz_id`（`{collection}:{file_id}:{chunk_id}` 唯一键）、`text`、`file_id` / `file_name` / `page_label`（引文元数据）、`collection`（= `graph_name`）。
-- **实体图（可选，`graph.schema_version = "grove-graph-2"`）**：`obie_enabled=true` 且本体存在的库，索引/回填后会额外写入
+- **实体图（可选，`graph.schema_version = "grove-graph-2"`）**：`graph_retrieval_enabled=true`（旧键 `obie_enabled=true` 兼容）且本体存在的库，索引/回填后会额外写入
   `:GroveEntity`（`biz_id = {collection}:entity:{ontology_class}:{归一化 name}`——strip/去首尾引号与标点/压缩空白/去尾部「的」/ASCII 小写，
   属性 `name` / `ontology_class` / `collection`）、
   `(GroveChunk)-[:MENTION]->(GroveEntity)` 边，以及本体谓词关系边 `(GroveEntity)-[:<谓词安全名>]->(GroveEntity)`
   （边带 `collection` + `file_id` + `chunk_biz_id` + `predicate`）。`graph.node_label` 与 `graph.node_count` 仍指
-  `GroveChunk` 节点；其余库（含未启用 OBIE 的 kb）仍是 `grove-chunk-1`，图里只有 `GroveChunk`、无关系边。
+  `GroveChunk` 节点；其余库（含未开启图检索的 kb）仍是 `grove-chunk-1`，图里只有 `GroveChunk`、无关系边。
 - **实测**：`get_nodes()` **不返回属性**（`properties: {}`）→ 读属性用 `execute_query` 的 Cypher；中文 `CONTAINS` 可用（FalkorDB 是字符串包含，不是分词）。
+- **开关与检索影响（每个库独立，默认 false）**：控制台 Semantica Collection 设置页的本体抽取面板中开启/关闭「图检索（导入自动生成图谱并参与检索）」（配置键 `graph_retrieval_enabled`）。
+  开 = 新导入自动抽取写图 + `/search`/`/chat` 检索时图参与（G2 合并式候选并入，无候选/图不可达/异常退回基线，响应契约不变）；
+  关 = 抽取与图检索都不做，与旧版完全一致。**已导入资料不自动补图**，回填只走手动脚本 `scripts/obie_extract_kb.py`。
 - **边界**：**只读**（别用 `GraphStore` 的 create/delete 改图，写路径归 Grove 的 API 或控制台）；
-  图腿不参与检索（图扩展召回实测负收益）；实体/关系只写入启用 OBIE 的库，调用方必须以 `graph.schema_version` 判断，
-  不能假定 `GroveEntity` 一定存在。
+  实体/关系只写入开启图检索的库，调用方必须以 `graph.schema_version` 判断，不能假定 `GroveEntity` 一定存在。
 
 ### 12.4 向量腿（`semantica.vector_store.VectorStore`）
 

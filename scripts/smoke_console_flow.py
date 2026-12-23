@@ -560,7 +560,7 @@ def build_spec() -> str:
         "private": False,
         "chunk_size": 0,
         "chunk_overlap": 0,
-        "obie_enabled": False,
+        "graph_retrieval_enabled": False,
         "obie_business_scenario": "",
         "obie_ontology_prompt": "",
         "obie_ontology": "",

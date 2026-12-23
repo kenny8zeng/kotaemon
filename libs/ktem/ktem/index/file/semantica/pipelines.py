@@ -32,6 +32,7 @@ import logging
 import os
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
@@ -984,11 +985,20 @@ class SemanticaIndexPipeline(IndexPipeline):
     def _start_obie_extraction(self, file_id: str, chunks) -> bool:
         """Kick off ontology-gated entity extraction in a background thread.
 
-        Off unless the kb config enabled OBIE and carries an ontology. The
-        thread is best-effort: failures are logged and never touch the vector
-        leg or the indexing result. Returns whether a run was started.
+        Off unless the kb's graph retrieval switch enabled extraction and the
+        config carries an ontology. The thread is best-effort: failures are
+        logged and never touch the vector leg or the indexing result. Returns
+        whether a run was started.
         """
-        if not self.obie_enabled or not self.obie_ontology or not chunks:
+        if not self.obie_enabled or not chunks:
+            return False
+        if not self.obie_ontology:
+            logger.info(
+                "graph retrieval is enabled for %s but no ontology is "
+                "configured; skipping extraction for file %s",
+                self.collection_name,
+                file_id,
+            )
             return False
         if obi_model_config() is None:
             logger.warning(
@@ -1019,6 +1029,8 @@ class SemanticaIndexPipeline(IndexPipeline):
                     collection,
                     file_id,
                 )
+            finally:
+                _evict_graph_entity_names(collection.split("--", 1)[0])
 
         threading.Thread(target=_run, name="grove-obie", daemon=True).start()
         return True
@@ -1230,6 +1242,170 @@ class SemanticaIndexingPipeline(IndexDocumentPipeline):
         return pipeline
 
 
+# ---- graph retrieval leg (G2 merge) ---------------------------------------
+
+#: OBIE entity nodes and chunk -> entity mentions written by extraction.
+GRAPH_ENTITY_NAMES_QUERY = """
+MATCH (e:GroveEntity) WHERE e.collection = $c
+RETURN DISTINCT e.name
+"""
+GRAPH_NEIGHBOR_NAMES_QUERY = """
+MATCH (a:GroveEntity)-[r]-(b:GroveEntity)
+WHERE a.collection = $c AND b.collection = $c AND a.name IN $names
+RETURN DISTINCT b.name
+"""
+GRAPH_MENTION_FILES_QUERY = """
+MATCH (c:GroveChunk)-[:MENTION]->(e:GroveEntity)
+WHERE c.collection = $c AND e.collection = $c AND e.name IN $names
+RETURN DISTINCT c.file_id
+"""
+#: Entity names are cached per collection to avoid re-reading the graph on
+#: every query; bounded by collection count and time so new extraction becomes
+#: visible without an operator action.
+GRAPH_ENTITY_CACHE_MAX_COLLECTIONS = 16
+GRAPH_ENTITY_CACHE_TTL_SECONDS = 60.0
+#: Expanded vector recall when graph candidates exist (single search call).
+GRAPH_RECALL_MULTIPLIER = 4
+GRAPH_RECALL_MAX = 800
+
+#: collection -> (monotonic timestamp, entity names)
+_semantica_entity_names: dict[str, tuple[float, list[str]]] = {}
+
+
+def _normalize_graph_text(text: str) -> str:
+    """NFKC + lower + strip whitespace/punctuation for lexical entity linking."""
+    normalized = unicodedata.normalize("NFKC", text or "").lower()
+    return "".join(
+        ch
+        for ch in normalized
+        if not (ch.isspace() or unicodedata.category(ch)[0] in "PS")
+    )
+
+
+def _collection_entity_names(collection_name: str) -> list[str]:
+    """Entity names of one graph collection, cached with a capacity bound."""
+    now = time.monotonic()
+    with _semantica_lock:
+        cached = _semantica_entity_names.get(collection_name)
+        if cached is not None and now - cached[0] < GRAPH_ENTITY_CACHE_TTL_SECONDS:
+            return cached[1]
+    store = _get_graph_store(collection_name)
+    result = store.execute_query(GRAPH_ENTITY_NAMES_QUERY, {"c": collection_name})
+    records = (result or {}).get("records") or []
+    names = list(dict.fromkeys(str(row[0]) for row in records if row and row[0]))
+    with _semantica_lock:
+        if (
+            collection_name not in _semantica_entity_names
+            and len(_semantica_entity_names) >= GRAPH_ENTITY_CACHE_MAX_COLLECTIONS
+        ):
+            oldest = min(
+                _semantica_entity_names,
+                key=lambda key: _semantica_entity_names[key][0],
+            )
+            _semantica_entity_names.pop(oldest, None)
+        _semantica_entity_names[collection_name] = (now, names)
+    return names
+
+
+def _evict_graph_entity_names(collection_name: str) -> None:
+    """Drop the cached entity names of one collection (next query re-reads)."""
+    with _semantica_lock:
+        _semantica_entity_names.pop(collection_name, None)
+
+
+def _link_graph_entities(query: str, entity_names: list[str]) -> list[str]:
+    """Lexical entity linking mirroring graph_eval.py.
+
+    A name links when its normalized form occurs in the normalized query or
+    the normalized query occurs in it; names shorter than two characters are
+    ignored to keep single-character noise out of the graph leg.
+    """
+    normalized_query = _normalize_graph_text(query)
+    if not normalized_query:
+        return []
+    linked: list[str] = []
+    for name in entity_names:
+        normalized_name = _normalize_graph_text(name)
+        if len(normalized_name) < 2:
+            continue
+        if normalized_name in normalized_query or (
+            len(normalized_query) >= 2 and normalized_query in normalized_name
+        ):
+            linked.append(name)
+    return linked
+
+
+def _graph_candidate_file_ids(query: str, collection_name: str) -> set[str]:
+    """Candidate file ids from the graph for ``query`` (no scope filtering)."""
+    graph_name = collection_name.split("--", 1)[0]
+    linked = _link_graph_entities(query, _collection_entity_names(graph_name))
+    if not linked:
+        return set()
+    store = _get_graph_store(graph_name)
+    neighbor_result = (
+        store.execute_query(
+            GRAPH_NEIGHBOR_NAMES_QUERY, {"c": graph_name, "names": linked}
+        )
+        or {}
+    )
+    linked_set = set(linked)
+    neighbors = [
+        str(row[0])
+        for row in (neighbor_result.get("records") or [])
+        if row
+        and row[0]
+        and str(row[0]) not in linked_set
+        and len(_normalize_graph_text(str(row[0]))) >= 2
+    ]
+    scope_names = list(dict.fromkeys(linked + neighbors))
+    mention_result = (
+        store.execute_query(
+            GRAPH_MENTION_FILES_QUERY, {"c": graph_name, "names": scope_names}
+        )
+        or {}
+    )
+    return {
+        str(row[0]) for row in (mention_result.get("records") or []) if row and row[0]
+    }
+
+
+def _retrieved_document_from_result(result: dict[str, Any]) -> RetrievedDocument:
+    """RetrievedDocument with the same metadata shape the baseline path used."""
+    metadata = result.get("metadata") or {}
+    return RetrievedDocument(
+        text=metadata.get("text", ""),
+        metadata={
+            "file_id": metadata.get("file_id", ""),
+            "file_name": metadata.get("file_name", ""),
+            "page_label": metadata.get("page_label", ""),
+            "chunk_id": metadata.get("chunk_id", ""),
+        },
+        score=float(result.get("score", 0.0)),
+    )
+
+
+def _chunk_dedup_key(document: RetrievedDocument) -> str:
+    chunk_id = document.metadata.get("chunk_id") or ""
+    if chunk_id:
+        return str(chunk_id)
+    return f"{document.metadata.get('file_id', '')}:{document.text}"
+
+
+def _merge_documents_by_chunk_id(
+    baseline: list[RetrievedDocument], candidates: list[RetrievedDocument]
+) -> list[RetrievedDocument]:
+    """Union baseline and graph candidates, dedup by chunk id, best score first."""
+    merged: dict[str, RetrievedDocument] = {}
+    for document in baseline:
+        merged.setdefault(_chunk_dedup_key(document), document)
+    for document in candidates:
+        key = _chunk_dedup_key(document)
+        existing = merged.get(key)
+        if existing is None or document.score > existing.score:
+            merged[key] = document
+    return sorted(merged.values(), key=lambda document: document.score, reverse=True)
+
+
 class SemanticaRetrievalPipeline(BaseFileIndexRetriever):
     """Retrieve via the in-process Semantica vector leg (library form).
 
@@ -1237,6 +1413,14 @@ class SemanticaRetrievalPipeline(BaseFileIndexRetriever):
     With ``use_reranking`` (default on) the top candidates are re-scored by the
     configured reranker (local bge-reranker-base by default, or the API backend
     with KH_SEMANTICA_RERANKER_BACKEND=api) before the top_k cut.
+
+    With ``graph_retrieval_enabled`` (per-kb switch) graph candidates are
+    merged G2-style into the baseline recall: hit entities (lexical link, plus
+    1-hop relation neighbours) -> MENTION chunk file_ids in scope -> expanded
+    vector recall filtered to those files -> dedup by chunk id keeping the
+    higher score. Any graph failure or empty candidate set falls back to the
+    exact baseline path. Off is byte-for-byte the baseline behaviour (no graph
+    calls, no extra vector search).
     """
 
     collection_name: str = "default"
@@ -1244,6 +1428,7 @@ class SemanticaRetrievalPipeline(BaseFileIndexRetriever):
     use_reranking: bool = True
     rerank_pool_size: int = RERANK_POOL_SIZE
     rerank_max_length: int = SEMANTICA_RERANKER_MAX_LENGTH
+    graph_retrieval_enabled: bool = False
 
     def run(
         self,
@@ -1282,28 +1467,72 @@ class SemanticaRetrievalPipeline(BaseFileIndexRetriever):
             max(self.top_k * SEARCH_CANDIDATE_MULTIPLIER, SEARCH_CANDIDATE_MIN),
             SEARCH_CANDIDATE_MAX,
         )
+        graph_candidates: set[str] = set()
+        if self.graph_retrieval_enabled:
+            graph_name = self.collection_name.split("--", 1)[0]
+            try:
+                graph_candidates = _graph_candidate_file_ids(text, self.collection_name)
+            except Exception as exc:  # noqa: BLE001 - graph failures degrade
+                _evict_graph_store(graph_name)
+                logger.warning(
+                    "graph retrieval unavailable for collection %s (%s); "
+                    "falling back to baseline retrieval",
+                    self.collection_name,
+                    exc,
+                )
+                graph_candidates = set()
+            else:
+                graph_candidates &= doc_id_set
+                if not graph_candidates:
+                    logger.info(
+                        "graph retrieval found no in-scope candidates for "
+                        "collection %s; using baseline retrieval",
+                        self.collection_name,
+                    )
+
+        expanded = bool(graph_candidates)
+        recall_limit = (
+            min(limit * GRAPH_RECALL_MULTIPLIER, GRAPH_RECALL_MAX)
+            if expanded
+            else limit
+        )
         with _semantica_lock:
             vector_store = _verified_vector_store(self.collection_name)
-            results = vector_store.search(text, limit=limit)
+            if not expanded:
+                results = vector_store.search(text, limit=limit)
+            else:
+                try:
+                    results = vector_store.search(text, limit=recall_limit)
+                except Exception as exc:  # noqa: BLE001 - fall back to baseline
+                    logger.warning(
+                        "graph expanded recall failed for collection %s (%s); "
+                        "falling back to baseline retrieval",
+                        self.collection_name,
+                        exc,
+                    )
+                    expanded = False
+                    graph_candidates = set()
+                    results = vector_store.search(text, limit=limit)
 
         docs: list[RetrievedDocument] = []
-        for result in results:
+        baseline_results = results[:limit] if expanded else results
+        for result in baseline_results:
             metadata = result.get("metadata") or {}
             # doc_ids filtering on chunk metadata (file_id)
             if metadata.get("file_id") not in doc_id_set:
                 continue
-            docs.append(
-                RetrievedDocument(
-                    text=metadata.get("text", ""),
-                    metadata={
-                        "file_id": metadata.get("file_id", ""),
-                        "file_name": metadata.get("file_name", ""),
-                        "page_label": metadata.get("page_label", ""),
-                        "chunk_id": metadata.get("chunk_id", ""),
-                    },
-                    score=float(result.get("score", 0.0)),
-                )
-            )
+            docs.append(_retrieved_document_from_result(result))
+
+        if expanded:
+            candidate_docs: list[RetrievedDocument] = []
+            for result in results:
+                metadata = result.get("metadata") or {}
+                file_id = metadata.get("file_id")
+                if file_id not in doc_id_set or file_id not in graph_candidates:
+                    continue
+                candidate_docs.append(_retrieved_document_from_result(result))
+            if candidate_docs:
+                docs = _merge_documents_by_chunk_id(docs, candidate_docs)
 
         rerank_ms = None
         if self.use_reranking and docs:
