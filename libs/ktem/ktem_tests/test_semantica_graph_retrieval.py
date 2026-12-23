@@ -259,9 +259,7 @@ def _wire_store(monkeypatch, vector_store, graph_store):
     monkeypatch.setattr(
         pipelines, "_verified_vector_store", lambda collection: vector_store
     )
-    monkeypatch.setattr(
-        pipelines, "_get_graph_store", lambda collection: graph_store
-    )
+    monkeypatch.setattr(pipelines, "_get_graph_store", lambda collection: graph_store)
 
 
 def test_switch_off_is_exactly_the_vector_baseline(monkeypatch):
@@ -308,9 +306,7 @@ def test_graph_hit_merges_candidates_with_scope_and_dedup(monkeypatch):
     from ktem.index.file.semantica import pipelines
 
     results = [_result("f_outside", "out", 0.998)]
-    results += [
-        _result("f_base", f"b{i}", 0.99 - i * 0.001) for i in range(50)
-    ]
+    results += [_result("f_base", f"b{i}", 0.99 - i * 0.001) for i in range(50)]
     results += [
         _result("f_candidate", "c1", 0.995),
         _result("f_candidate", "b0", 0.999),
@@ -373,9 +369,7 @@ def test_graph_candidate_outside_scope_does_not_expand(monkeypatch):
     results = [_result("f_base", f"b{i}", 0.9 - i * 0.001) for i in range(60)]
     results.append(_result("f_outside", "out", 0.99))
     vector_store = _FakeVectorStore(results)
-    graph_store = _FakeGraphStore(
-        entity_names=["退货政策"], mention_files=["f_outside"]
-    )
+    graph_store = _FakeGraphStore(entity_names=["退货政策"], mention_files=["f_outside"])
     _wire_store(monkeypatch, vector_store, graph_store)
 
     pipeline = pipelines.SemanticaRetrievalPipeline(
@@ -445,9 +439,7 @@ def test_entity_name_cache_is_reused_and_bounded(monkeypatch):
 
     results = [_result("f_base", "b0", 0.9)]
     vector_store = _FakeVectorStore(results)
-    graph_store = _FakeGraphStore(
-        entity_names=["退货政策"], mention_files=["f_base"]
-    )
+    graph_store = _FakeGraphStore(entity_names=["退货政策"], mention_files=["f_base"])
     _wire_store(monkeypatch, vector_store, graph_store)
     pipeline = pipelines.SemanticaRetrievalPipeline(
         collection_name="kh_index_2",
