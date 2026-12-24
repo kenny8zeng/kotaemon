@@ -138,6 +138,7 @@ curl -s -X POST "$GROVE_API_BASE/kbs/2/search" -H "Authorization: Bearer $GROVE_
 - **越权回 404 还是 403**：作用域外永远 404；作用域内角色不足才 403。scoped admin 调 `POST /kbs` 或 `/auth/tokens*` 得 403 `unscoped_admin_required`。
 - **token 明文丢了**：`POST /auth/tokens` 明文只在 201 出现一次，Grove 只存哈希，找不回来；吊销旧的重签。bootstrap 只能改 `GROVE_API_KEY` 并重启。
 - **`state=deleting` 时描述对象仍 200**：直到拆除完成才 404；数据面/其余写操作一律 404（再次 DELETE 仍 202）。
+- **本体校验的问题列表来自 Semantica，且分 error/warning**：控制台生成/校验本体时先经 `semantica.ontology` 的 `OntologyValidator` / `OntologyQualityGate` / `NamingConventions` / `CompetencyQuestionsManager`，再过抽取器 `ExtractionSchema.from_ontology`；只有破坏抽取的（无类、未定义端点、无法被抽取器加载）是 error，命名/覆盖度/能力问题建议是 warning。存盘 JSON 形状与 `PUT ontology` 契约不变；命名规范化只作用于新生成的本体，不改写已有本体。
 - **`PUT ontology` 后没看到文档被重抽**：预期行为——只写入新版本定义（`source: "imported"`），不触发重新抽取；重抽是操作员的重建动作，不在契约内。
 - **`format=turtle` 不会 406**：`turtle`/`json` 总是可用；`rdfxml`/`json-ld` 在 rdflib 缺失时不可用（请求回 406，`code` 仍是 `invalid_request`）。选格式前看 `ontology.formats`。
 - **显式拒绝、不静默降级**：`include.vectors=true`（服务不回向量）、`filters.metadata`、未知字段、`mode` 不在 `retrieval.modes` 内 → `400`；超 `GROVE_MAX_UPLOAD_BYTES`（默认 50 MiB）→ `413 payload_too_large`；类型不在 loader 白名单 → `415 unsupported_media_type`（均在落盘/落库前拒绝）。

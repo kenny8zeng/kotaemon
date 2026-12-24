@@ -15,20 +15,36 @@ Three pieces:
 
 ``generate_ontology``
     Business scenario -> ontology dict (via an OpenAI-compatible endpoint).
+    The LLM call and its tolerant JSON parsing stay ours (the gateway narrates
+    inside JSON, and the prompt carries product rules + competency questions
+    that Semantica's ``LLMOntologyGenerator`` drops); Semantica finishes the
+    result: ``NamingConventions`` normalises new names, then the quality gate
+    and validator check it.
 
 ``validate_ontology``
-    Ontology dict -> readable problems, plus a check that
-    ``ExtractionSchema.from_ontology`` can actually consume it. An ontology
-    that parses but drops every entity is worse than no ontology, because the
-    extraction looks like it ran.
+    Ontology dict -> readable problems. Semantica-first:
+
+    * ``OntologyValidator`` -- structural check;
+    * ``OntologyQualityGate`` -- deterministic quality gate over the adapted
+      ontology (single ontology dict, no instance graph);
+    * ``NamingConventions`` -- PascalCase classes / camelCase properties;
+    * ``CompetencyQuestionsManager`` -- can the ontology answer its questions;
+    * ``ExtractionSchema.from_ontology`` -- can the extractor consume it. An
+      ontology that parses but drops every entity is worse than no ontology,
+      because the extraction looks like it ran.
+
+    The hand-written structural checks remain only as the fallback when the
+    Semantica sidecar venv is absent (local dev without the sidecar).
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any
 
 __all__ = [
     "DEFAULT_ONTOLOGY_PROMPT",
@@ -36,9 +52,15 @@ __all__ = [
     "OntologyError",
     "OntologyMissingScenario",
     "OntologyGenerationError",
+    "OntologyValidationReport",
     "GeneratedOntology",
     "generate_ontology",
     "validate_ontology",
+    "validate_ontology_report",
+    "normalize_ontology_names",
+    "to_semantica_ontology",
+    "ontology_to_shacl",
+    "ontology_to_owl",
     "build_ontology_prompt",
 ]
 
@@ -109,9 +131,9 @@ class OntologyGenerationError(OntologyError):
 class GeneratedOntology:
     """A generated ontology plus whatever the validator found wrong with it."""
 
-    ontology: Dict[str, Any]
-    issues: List[str] = field(default_factory=list)
-    competency_questions: List[str] = field(default_factory=list)
+    ontology: dict[str, Any]
+    issues: list[str] = field(default_factory=list)
+    competency_questions: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -319,37 +341,216 @@ def generate_ontology(
         except OntologyGenerationError as exc:
             last_error = exc
             continue
-        issues = validate_ontology(ontology)
+        ontology = normalize_ontology_names(ontology)
+        report = validate_ontology_report(ontology)
         return GeneratedOntology(
             ontology=ontology,
-            issues=issues,
+            issues=report.issues,
             competency_questions=list(ontology.get("competency_questions") or []),
         )
 
     assert last_error is not None
     raise last_error
 
-    issues = validate_ontology(ontology)
-    return GeneratedOntology(
-        ontology=ontology,
-        issues=issues,
-        competency_questions=list(ontology.get("competency_questions") or []),
-    )
+
+# ---------------------------------------------------------------------------
+# Semantica ontology integration
+# ---------------------------------------------------------------------------
+
+#: Semantica's quality gate classifies properties as object vs data and the
+#: stored OBIE schema has no ``type`` field (extraction never needed one).
+#: The adapter fills it from the range: literal datatypes -> ``data``,
+#: anything else -> ``object``. Without it the gate reports
+#: MISSING_PROPERTY_TYPE on every property of an existing ontology.
+_DATATYPE_RANGES = {
+    "string",
+    "boolean",
+    "decimal",
+    "float",
+    "double",
+    "integer",
+    "int",
+    "long",
+    "short",
+    "byte",
+    "date",
+    "datetime",
+    "datetimestamp",
+    "time",
+    "duration",
+    "anyuri",
+}
 
 
-def validate_ontology(ontology: Any) -> List[str]:
-    """Return human-readable problems; an empty list means it is usable.
+def _semantica_attr(module_name: str, attr: str) -> Any:
+    """Resolve one symbol from semantica in the sidecar venv (lazy import).
 
-    Two layers, because they fail differently:
-
-    * structural -- does it have classes, do relations point at known classes.
-      These are the mistakes a model actually makes.
-    * consumer -- can ``ExtractionSchema.from_ontology`` read it. An ontology
-      that survives the structural check but yields zero concepts would gate
-      every extraction away, which looks like "the model found nothing".
+    Single seam for the sidecar dependency: semantica cannot be imported into
+    the app environment (pydantic conflict, see syspath.py), and tests need to
+    stub these calls without the venv being present.
     """
-    issues: List[str] = []
+    from ..syspath import ensure_semantica_importable
 
+    ensure_semantica_importable()
+    import importlib
+
+    return getattr(importlib.import_module(module_name), attr)
+
+
+def _local_name(value: Any) -> str:
+    """Last segment of an IRI/CURIE/name, lowercased (datatype comparison)."""
+    text = str(value).strip().strip("<>")
+    if "http://" in text or "https://" in text:
+        text = text.rstrip("/").rsplit("#" if "#" in text else "/", 1)[-1]
+    elif ":" in text:
+        text = text.rsplit(":", 1)[-1]
+    return text.lower()
+
+
+def _property_type(prop: dict[str, Any]) -> str:
+    """Infer semantica's object/data property type from the stored range."""
+    ranges = prop.get("range") or []
+    if isinstance(ranges, str):
+        ranges = [ranges]
+    if ranges and all(_local_name(item) in _DATATYPE_RANGES for item in ranges):
+        return "data"
+    return "object"
+
+
+def to_semantica_ontology(ontology: dict[str, Any]) -> dict[str, Any]:
+    """Pure adapter: stored OBIE shape -> the dict semantica.ontology expects.
+
+    Storage and API responses keep the original shape; this only adds the
+    fields semantica reads (``uri`` on the ontology and its elements, ``type``
+    on properties). The input is never mutated.
+    """
+    base_uri = str(ontology.get("base_uri") or "https://example.org/ontology/")
+    adapted = copy.deepcopy(ontology)
+    adapted.setdefault("uri", base_uri)
+    adapted.setdefault("base_uri", base_uri)
+
+    classes = []
+    for item in adapted.get("classes") or []:
+        if isinstance(item, dict):
+            entry = dict(item)
+            name = str(entry.get("name") or entry.get("label") or "")
+            if name:
+                entry.setdefault("uri", base_uri + name)
+            classes.append(entry)
+        else:
+            classes.append(item)
+    adapted["classes"] = classes
+
+    properties = []
+    for item in adapted.get("properties") or []:
+        if isinstance(item, dict):
+            entry = dict(item)
+            entry.setdefault("type", _property_type(entry))
+            name = str(entry.get("name") or "")
+            if name:
+                entry.setdefault("uri", base_uri + name)
+            properties.append(entry)
+        else:
+            properties.append(item)
+    adapted["properties"] = properties
+    return adapted
+
+
+def _needs_shape_fix(name: str, *, is_class: bool) -> bool:
+    """Whether a name really breaks Semantica's case/identifier convention.
+
+    Semantica's ``NamingConventions`` also flags heuristics that are wrong for
+    domain names: every name ending in ``s`` is called plural (``StockStatus``
+    -> ``Stockstatu``) and object properties must start with a fixed verb list
+    (``madeBy``/``soldVia`` fail, with the suggestion equal to the name).
+    Only surface a suggestion when the name itself violates case or has
+    separators, so existing ontologies are reported for real problems only.
+    """
+    if not name or not name.isalnum():
+        return True
+    return not (name[0].isupper() if is_class else name[0].islower())
+
+
+def normalize_ontology_names(ontology: dict[str, Any]) -> dict[str, Any]:
+    """Normalise class/property names of a *newly generated* ontology.
+
+    Runs Semantica's ``NamingConventions`` on generated output only; operator
+    edited or stored ontologies are never rewritten (validation only warns).
+    Returns the ontology unchanged when the Semantica sidecar is unavailable.
+    """
+    if not isinstance(ontology, dict):
+        return ontology
+    try:
+        conventions = _semantica_attr(
+            "semantica.ontology.naming_conventions", "NamingConventions"
+        )()
+    except ImportError:
+        return ontology
+
+    normalized = copy.deepcopy(ontology)
+    class_renames: dict[str, str] = {}
+    taken = {
+        str(item.get("name"))
+        for item in normalized.get("classes") or []
+        if isinstance(item, dict) and item.get("name")
+    }
+    for item in normalized.get("classes") or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        name = str(item["name"])
+        if not _needs_shape_fix(name, is_class=True):
+            continue
+        suggestion = str(conventions.normalize_class_name(name) or "")
+        if not suggestion or suggestion == name or suggestion in taken:
+            continue
+        class_renames[name] = suggestion
+        taken.discard(name)
+        taken.add(suggestion)
+        item["name"] = suggestion
+
+    for item in normalized.get("properties") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        if name and _needs_shape_fix(name, is_class=False):
+            suggestion = str(
+                conventions.normalize_property_name(name, _property_type(item)) or ""
+            )
+            if suggestion and suggestion != name:
+                item["name"] = suggestion
+        for key in ("domain", "range"):
+            values = item.get(key)
+            if isinstance(values, str):
+                item[key] = class_renames.get(values, values)
+            elif isinstance(values, list):
+                item[key] = [class_renames.get(str(v), v) for v in values]
+    return normalized
+
+
+@dataclass
+class OntologyValidationReport:
+    """Readable problems split by severity.
+
+    ``errors`` are things that break extraction (or the ontology contract);
+    ``warnings`` are suggestions -- naming, coverage, competency questions --
+    that must not block saving an existing ontology.
+    """
+
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.issues
+
+    @property
+    def issues(self) -> list[str]:
+        return self.errors + self.warnings
+
+
+def _as_ontology_dict(
+    ontology: Any, report: OntologyValidationReport
+) -> dict[str, Any] | None:
     if isinstance(ontology, str):
         try:
             # Same tolerant parse as generation: an operator pasting a JSON
@@ -357,25 +558,162 @@ def validate_ontology(ontology: Any) -> List[str]:
             # newline inside a string.
             ontology = json.loads(ontology, strict=False)
         except json.JSONDecodeError:
-            return ["本体不是合法 JSON。"]
-
+            report.errors.append("本体不是合法 JSON。")
+            return None
     if not isinstance(ontology, dict):
-        return ["本体必须是一个 JSON 对象。"]
+        report.errors.append("本体必须是一个 JSON 对象。")
+        return None
+    return ontology
 
-    classes = ontology.get("classes") or []
-    properties = ontology.get("properties") or []
 
-    class_names = set()
-    for item in classes:
+def _class_names(ontology: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for item in ontology.get("classes") or []:
         name = (
             (item.get("name") or item.get("label")) if isinstance(item, dict) else item
         )
         if name:
-            class_names.add(str(name))
-    if not class_names:
-        issues.append("本体没有任何类（classes）——抽取时所有实体都会被过滤掉。")
+            names.add(str(name))
+    return names
 
-    for prop in properties:
+
+def _competency_questions(ontology: dict[str, Any]) -> list[str]:
+    return [
+        str(question)
+        for question in (ontology.get("competency_questions") or [])
+        if str(question).strip()
+    ]
+
+
+def _quality_issue_message(issue: Any) -> str:
+    """Map a Semantica quality-gate issue to the panel's reader-facing text."""
+    code = str(getattr(issue, "code", "") or "").upper()
+    element = getattr(issue, "element_id", None) or ""
+    details = getattr(issue, "details", None) or {}
+    message = str(getattr(issue, "message", "") or "")
+    if code == "UNKNOWN_DOMAIN":
+        return f"关系 {element} 引用了未定义的类：{details.get('domain')}"
+    if code in ("UNKNOWN_RANGE", "UNRESOLVED_RELATIONSHIP_ENDPOINT"):
+        unknown = details.get("range") or details.get("target") or message
+        return f"关系 {element} 引用了未定义的类：{unknown}"
+    if code in ("MISSING_DOMAIN", "MISSING_RANGE", "ORPHAN_PROPERTY"):
+        return f"关系 {element or '<未命名>'} 缺少 domain 或 range，无法校验抽取结果。"
+    if code == "MISSING_PROPERTY_TYPE":
+        return f"关系 {element or '<未命名>'} 缺少 type（object/data）。"
+    if code == "UNKNOWN_PROPERTY_TYPE":
+        return f"关系 {element or '<未命名>'} 的 type 无法识别。"
+    if code == "INVALID_DATATYPE_RANGE":
+        bad_range = details.get("range") or message
+        return f"关系 {element or '<未命名>'} 的 range 不是有效数据类型：{bad_range}"
+    if code == "ORPHAN_CLASS":
+        return f"类 {element} 没有被任何关系引用。"
+    if code == "MISSING_PROPERTIES":
+        return "本体没有任何关系（properties），只能抽实体、抽不出关系。"
+    if code == "MISSING_PROPERTY_ID":
+        return f"关系缺少名字（name）：索引 {details.get('index')}"
+    if code == "INVALID_PROPERTY":
+        return f"关系必须是对象：索引 {details.get('index')}"
+    if code in ("MISSING_CLASSES",):
+        return "本体没有任何类（classes）——抽取时所有实体都会被过滤掉。"
+    if code == "INVALID_ONTOLOGY":
+        return "本体必须是一个 JSON 对象。"
+    return message
+
+
+def _add_quality_gate_findings(
+    adapted: dict[str, Any], questions: list[str], report: OntologyValidationReport
+) -> None:
+    gate_cls = _semantica_attr("semantica.ontology.quality_gate", "OntologyQualityGate")
+    gate_report = gate_cls().check(adapted, competency_questions=questions or None)
+    for issue in getattr(gate_report, "issues", None) or []:
+        severity = str(getattr(issue.severity, "name", issue.severity)).upper()
+        target = report.errors if severity in ("ERROR", "CRITICAL") else report.warnings
+        target.append(_quality_issue_message(issue))
+
+
+def _add_naming_findings(
+    adapted: dict[str, Any], report: OntologyValidationReport
+) -> None:
+    conventions_cls = _semantica_attr(
+        "semantica.ontology.naming_conventions", "NamingConventions"
+    )
+    conventions = conventions_cls()
+    for item in adapted.get("classes") or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        name = str(item["name"])
+        valid, suggestion = conventions.validate_class_name(name)
+        if valid or not suggestion or suggestion == name:
+            continue
+        if not _needs_shape_fix(name, is_class=True):
+            continue
+        report.warnings.append(
+            f"命名建议：类 {name} 改为 {suggestion}（Semantica NamingConventions）。"
+        )
+    for item in adapted.get("properties") or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        name = str(item["name"])
+        valid, suggestion = conventions.validate_property_name(
+            name, _property_type(item)
+        )
+        if valid or not suggestion or suggestion == name:
+            continue
+        if not _needs_shape_fix(name, is_class=False):
+            continue
+        report.warnings.append(
+            f"命名建议：关系 {name} 改为 {suggestion}（Semantica NamingConventions）。"
+        )
+
+
+def _add_competency_question_findings(
+    adapted: dict[str, Any], questions: list[str], report: OntologyValidationReport
+) -> None:
+    if not questions:
+        return
+    manager_cls = _semantica_attr(
+        "semantica.ontology.competency_questions", "CompetencyQuestionsManager"
+    )
+    manager = manager_cls()
+    for question in questions:
+        manager.add_question(question)
+    manager.validate_ontology(adapted)
+    for entry in getattr(manager, "questions", None) or []:
+        text = str(getattr(entry, "question", "") or "")
+        if getattr(entry, "answerable", True):
+            continue
+        # Semantica matches space-separated English keywords against element
+        # names; a Chinese question (even one naming a product) has no such
+        # keywords and would always come back unanswerable, so it must not be
+        # reported as a coverage gap.
+        if re.search(r"[\u4e00-\u9fff]", text):
+            continue
+        report.warnings.append(f"能力问题可能无法由当前本体回答：{text}")
+
+
+def _add_semantica_findings(
+    data: dict[str, Any], questions: list[str], report: OntologyValidationReport
+) -> None:
+    adapted = to_semantica_ontology(data)
+    validator_cls = _semantica_attr(
+        "semantica.ontology.ontology_validator", "OntologyValidator"
+    )
+    validation = validator_cls().validate(adapted)
+    for message in getattr(validation, "errors", None) or []:
+        report.errors.append(f"本体结构校验未通过：{message}")
+    for message in getattr(validation, "warnings", None) or []:
+        report.warnings.append(f"（结构提示）{message}")
+    _add_quality_gate_findings(adapted, questions, report)
+    _add_naming_findings(adapted, report)
+    _add_competency_question_findings(adapted, questions, report)
+
+
+def _add_legacy_structure_findings(
+    data: dict[str, Any], report: OntologyValidationReport
+) -> None:
+    """Structural checks used only when the Semantica sidecar is absent."""
+    class_names = _class_names(data)
+    for prop in data.get("properties") or []:
         if not isinstance(prop, dict):
             continue
         pname = prop.get("name") or prop.get("label") or "<未命名>"
@@ -386,41 +724,107 @@ def validate_ontology(ontology: Any) -> List[str]:
         if isinstance(rng, str):
             rng = [rng]
         if not domain or not rng:
-            issues.append(f"关系 {pname} 缺少 domain 或 range，无法校验抽取结果。")
+            report.warnings.append(f"关系 {pname} 缺少 domain 或 range，无法校验抽取结果。")
         for endpoint in list(domain) + list(rng):
             endpoint = str(endpoint)
             # xsd:* and other literals are legitimately not classes.
             if endpoint.startswith("xsd:") or endpoint.startswith("http"):
                 continue
             if endpoint not in class_names:
-                issues.append(f"关系 {pname} 引用了未定义的类：{endpoint}")
+                report.errors.append(f"关系 {pname} 引用了未定义的类：{endpoint}")
 
+
+def _check_extraction_consumer(
+    data: dict[str, Any], report: OntologyValidationReport
+) -> None:
+    """Can ``ExtractionSchema.from_ontology`` actually read this ontology."""
     try:
-        # Same lazy-import contract as pipelines.py: the sidecar venv is put on
-        # sys.path by ensure_semantica_importable() before the import, because
-        # semantica cannot live in the main environment (pydantic conflict).
-        from ..syspath import ensure_semantica_importable
-
-        ensure_semantica_importable()
-        # Imported through importlib on purpose: semantica lives in the sidecar
-        # venv, so neither the language server nor mypy can resolve it, even
-        # though it is importable at run time (see syspath.py). A static
-        # ``from ... import`` here would be a permanent false positive.
-        import importlib
-
-        ExtractionSchema = importlib.import_module(
-            "semantica.semantic_extract.schema"
-        ).ExtractionSchema
-
-        schema = ExtractionSchema.from_ontology(ontology)
+        schema_cls = _semantica_attr(
+            "semantica.semantic_extract.schema", "ExtractionSchema"
+        )
+        schema = schema_cls.from_ontology(data)
         if not schema.concepts:
-            issues.append("本体解析后没有任何可用概念，抽取会被全部拦掉。")
+            report.errors.append("本体解析后没有任何可用概念，抽取会被全部拦掉。")
         if not schema.predicates:
-            issues.append("本体没有任何关系（properties），只能抽实体、抽不出关系。")
+            report.warnings.append("本体没有任何关系（properties），只能抽实体、抽不出关系。")
     except Exception as exc:  # noqa: BLE001 - the message is the payload
-        issues.append(f"本体无法被抽取器加载：{type(exc).__name__}: {exc}")
+        report.errors.append(f"本体无法被抽取器加载：{type(exc).__name__}: {exc}")
 
-    if not ontology.get("competency_questions"):
-        issues.append("建议补充能力问题（competency_questions）——它同时是本体覆盖度的验收标准。")
 
-    return issues
+def _dedupe(report: OntologyValidationReport) -> None:
+    """Collapse identical messages, keeping the first (highest-severity) one."""
+    seen: set[str] = set()
+    for bucket in (report.errors, report.warnings):
+        kept: list[str] = []
+        for message in bucket:
+            if message in seen:
+                continue
+            seen.add(message)
+            kept.append(message)
+        bucket[:] = kept
+
+
+def validate_ontology_report(ontology: Any) -> OntologyValidationReport:
+    """Validate an ontology with Semantica and split errors from warnings."""
+    report = OntologyValidationReport()
+    data = _as_ontology_dict(ontology, report)
+    if data is None:
+        return report
+
+    if not _class_names(data):
+        report.errors.append("本体没有任何类（classes）——抽取时所有实体都会被过滤掉。")
+
+    questions = _competency_questions(data)
+    try:
+        _add_semantica_findings(data, questions, report)
+    except ImportError:
+        _add_legacy_structure_findings(data, report)
+    except Exception as exc:  # noqa: BLE001 - never crash the panel over a gate bug
+        report.warnings.append(f"Semantica 本体校验未完成：{type(exc).__name__}: {exc}")
+        _add_legacy_structure_findings(data, report)
+
+    _check_extraction_consumer(data, report)
+    if not questions:
+        report.warnings.append("建议补充能力问题（competency_questions）——它同时是本体覆盖度的验收标准。")
+    _dedupe(report)
+    return report
+
+
+def validate_ontology(ontology: Any) -> list[str]:
+    """Return human-readable problems; an empty list means it is usable.
+
+    Errors first, then warnings; both are shown in the operator panel (the
+    warnings are prefixed/labelled) so an existing ontology is never blocked
+    by a stylistic suggestion.
+    """
+    return validate_ontology_report(ontology).issues
+
+
+def _require_ontology_dict(ontology: Any) -> dict[str, Any]:
+    if isinstance(ontology, str):
+        ontology = json.loads(ontology, strict=False)
+    if not isinstance(ontology, dict):
+        raise ValueError("本体必须是一个 JSON 对象")
+    return ontology
+
+
+def ontology_to_shacl(ontology: Any) -> str:
+    """Export Semantica SHACL shapes (turtle) for a stored ontology.
+
+    Internal capability only -- no API endpoint exposes it yet, and running
+    the shapes needs ``pyshacl``, which is not installed in the sidecar.
+    """
+    data = _require_ontology_dict(ontology)
+    adapted = to_semantica_ontology(data)
+    engine_cls = _semantica_attr("semantica.ontology.engine", "OntologyEngine")
+    return engine_cls().to_shacl(adapted, base_uri=adapted.get("base_uri"))
+
+
+def ontology_to_owl(ontology: Any, format: str = "turtle") -> str:
+    """Export OWL (turtle by default) via ``OntologyEngine.to_owl``.
+
+    Internal capability only -- no API endpoint exposes it yet.
+    """
+    data = _require_ontology_dict(ontology)
+    engine_cls = _semantica_attr("semantica.ontology.engine", "OntologyEngine")
+    return engine_cls().to_owl(to_semantica_ontology(data), format=format)

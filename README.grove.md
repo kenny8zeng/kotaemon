@@ -349,7 +349,10 @@ source，`status=ready`，`chunk_count` 取该文件的可检索块数：`index_
 在 Semantica Collection 的设置页里：
 
 1. 填「业务场景说明」（用日常语言写业务是什么、客户会问什么）；
-2. 点「生成/校验本体」→ 生成 OWL 本体（可自定义 prompt，留空用内置默认）；
+2. 点「生成/校验本体」→ 生成 OWL 本体（可自定义 prompt，留空用内置默认）；校验走 Semantica 本体能力
+   （`OntologyValidator` + `OntologyQualityGate` + `NamingConventions` + `CompetencyQuestionsManager`，再跑抽取器
+   `ExtractionSchema.from_ontology` 门禁），问题列表分 error/warning：只有会让抽取失效的才算 error，
+   命名/覆盖度建议只是 warning，不阻挡已有本体保存；新生成的本体才跑命名规范化；
 3. 人工审阅修改后保存；已有本体时按钮只校验不覆盖（防误冲人工成果）；
 4. 开启「图检索（导入自动生成图谱并参与检索）」后，新导入的文档按本体约束抽取实体与关系写进图，检索时图参与（G2 合并式）。
 
