@@ -7,15 +7,9 @@ from .ontology import (
     OntologyError,
     OntologyGenerationError,
     OntologyMissingScenario,
-    OntologyValidationReport,
     build_ontology_prompt,
     generate_ontology,
-    normalize_ontology_names,
-    ontology_to_owl,
-    ontology_to_shacl,
-    to_semantica_ontology,
     validate_ontology,
-    validate_ontology_report,
 )
 
 __all__ = [
@@ -25,13 +19,7 @@ __all__ = [
     "OntologyError",
     "OntologyGenerationError",
     "OntologyMissingScenario",
-    "OntologyValidationReport",
     "build_ontology_prompt",
     "generate_ontology",
-    "normalize_ontology_names",
-    "ontology_to_owl",
-    "ontology_to_shacl",
-    "to_semantica_ontology",
     "validate_ontology",
-    "validate_ontology_report",
 ]
