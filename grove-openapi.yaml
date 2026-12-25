@@ -2044,8 +2044,20 @@ components:
           examples: ["ok"]
         version:
           type: string
-          description: Grove build version.
-          examples: ["2.0.0"]
+          description: |
+            Build/version identity of the running deployment. A released image
+            bakes its tag in at build time (e.g. `grove-v0.3.10`); when no
+            build version is supplied it falls back to a detected value
+            (`<package-version>+<commit7>` or `dev+<commit7>`), never a
+            hard-coded placeholder. `info.version` above is the API contract
+            version and is unrelated.
+          examples: ["grove-v0.3.10"]
+        commit:
+          type: string
+          description: |
+            Short (7-character) commit the running build was made from, baked
+            in at image build time alongside `version`; empty when unknown.
+          examples: ["0176029"]
         checks:
           type: object
           description: |

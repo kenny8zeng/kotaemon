@@ -1070,6 +1070,7 @@ class KnowledgeBaseService:
         body = {
             "status": status,
             "version": self.settings.service_version,
+            "commit": self.settings.service_commit,
             "checks": checks,
         }
         http_status = 503 if status == "error" else 200

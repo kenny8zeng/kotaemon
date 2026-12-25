@@ -160,7 +160,10 @@ uv pip install --python .semantica-venv/bin/python \
 
 ```bash
 # 构建（约 15-30 分钟；镜像约 4.5 GB）
-docker build -f Dockerfile.grove -t grove:local .
+# GROVE_VERSION / GROVE_COMMIT 会写入镜像并出现在 GET /health 的 version/commit，
+docker build -f Dockerfile.grove -t grove:local \
+    --build-arg GROVE_VERSION=grove-v0.3.10 \
+    --build-arg GROVE_COMMIT=$(git rev-parse --short HEAD) .
 
 # 起 API 服务（应用接入形态）
 docker run -d --name grove-api -p 8081:8081 --env-file grove.env \
@@ -191,6 +194,8 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 
 镜像自带 `HEALTHCHECK`（`scripts/grove_healthcheck.py`），分别报告 sidecar、模型、reranker
 档位与各依赖；FalkorDB/Qdrant 不通即 unhealthy。
+`GET /health` 的 `version` 是镜像内置的构建版本（上面 `--build-arg GROVE_VERSION` 烘入，未传时为检测/兜底值），
+`commit` 是 `--build-arg GROVE_COMMIT` 记录的短 commit（未传时依次回退到仓库 HEAD / 空串）。
 
 ### 镜像内置的 embedding 模型与三级检索质量
 
@@ -208,7 +213,8 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 
 `.github/workflows/grove-image.yaml`：PR 时构建验证不推送；打 `v*` / `grove-v*` tag 时
 推 `ghcr.io/<owner>/kotaemon:grove-<tag>` 并拉回验证（起容器 → HTTP 200 → 容器内健康检查 →
-`import semantica`）。
+`import semantica`）。workflow 会把本次 tag 作为 `GROVE_VERSION`、`GITHUB_SHA` 作为 `GROVE_COMMIT`
+传进构建，因此 `/health.version` 能直接看出镜像版本。
 
 ```bash
 git tag grove-v0.3.2 && git push origin grove-v0.3.2

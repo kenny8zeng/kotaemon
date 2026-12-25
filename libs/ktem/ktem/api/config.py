@@ -16,7 +16,8 @@ runtime, and a test can build one object and know exactly what the app runs with
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import subprocess
+from dataclasses import dataclass, field
 from typing import Optional
 
 from ..file_store import FILE_STORE_MODES
@@ -84,6 +85,72 @@ WIRED_BACKENDS: tuple[str, ...] = ("faiss", "qdrant")
 
 #: Fallback base URI for ontologies that carry no ``base_uri`` of their own.
 DEFAULT_ONTOLOGY_BASE_URI = "https://grove.example.org/ontology/"
+
+#: Values an old deployment may still carry from the placeholder era; they are
+#: treated as unset so ``/health`` never reports a made-up version.
+_VERSION_PLACEHOLDERS = frozenset({"1.0.0", "unknown", "none"})
+
+
+def _git_output(args: list[str]) -> str:
+    """Run one git query in the current directory; "" when git is unavailable."""
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _detect_commit() -> str:
+    """Short commit of the current checkout, or "" outside a git work tree."""
+    return _git_output(["rev-parse", "--short", "HEAD"])[:7]
+
+
+def _detect_version() -> str:
+    """Best-effort build version when ``GROVE_VERSION`` is not provided.
+
+    Inside the image this is never reached for a released build: the Dockerfile
+    bakes ``GROVE_VERSION`` in. Locally it prefers ``git describe`` (the tag,
+    plus distance/commit when dirty or ahead), then the installed package
+    metadata, then the honest fallback ``dev``.
+    """
+    described = _git_output(["describe", "--tags", "--always", "--dirty"])
+    if described:
+        return described
+    try:
+        from importlib.metadata import version as package_version
+
+        found = package_version("kotaemon")
+    except Exception:  # noqa: BLE001 - metadata may be absent in a bare image
+        return "dev"
+    return found or "dev"
+
+
+def _resolve_commit() -> str:
+    """``GROVE_COMMIT`` if set, else the checkout's short HEAD, else ""."""
+    raw = _env("GROVE_COMMIT", "")
+    if raw and raw.lower() not in _VERSION_PLACEHOLDERS:
+        return raw[:7]
+    return _detect_commit()
+
+
+def _resolve_version() -> str:
+    """``GROVE_VERSION`` if set, else a detected version (with commit)."""
+    raw = _env("GROVE_VERSION", "")
+    if raw and raw.lower() not in _VERSION_PLACEHOLDERS:
+        return raw
+    detected = _detect_version()
+    commit = _resolve_commit()
+    if commit and commit not in detected:
+        return f"{detected}+{commit}"
+    return detected
 
 
 def _env(name: str, default: str = "") -> str:
@@ -187,7 +254,11 @@ class GroveApiSettings:
     health_optional: frozenset[str] = frozenset({"reranker", "chat"})
 
     # --- the service itself ----------------------------------------------
-    service_version: str = "1.0.0"
+    #: Build/version identity reported by ``GET /health`` (``GROVE_VERSION``,
+    #: baked into the image at build time). Never a hard-coded placeholder.
+    service_version: str = field(default_factory=_resolve_version)
+    #: Short commit of the build (``GROVE_COMMIT``), empty when unknown.
+    service_commit: str = field(default_factory=_resolve_commit)
     api_host: str = "127.0.0.1"
     api_port: int = 8081
     #: Validate every response against the spec's field tables; mismatches are
@@ -256,7 +327,8 @@ class GroveApiSettings:
                 "GROVE_ONTOLOGY_BASE_URI", DEFAULT_ONTOLOGY_BASE_URI
             ),
             health_optional=optional,
-            service_version=_env("GROVE_VERSION", "1.0.0"),
+            service_version=_resolve_version(),
+            service_commit=_resolve_commit(),
             api_host=_env("GROVE_API_HOST", "127.0.0.1"),
             api_port=_env_int("GROVE_API_PORT", 8081),
             validate_responses=_env_bool("GROVE_VALIDATE_RESPONSES", True),

@@ -117,6 +117,12 @@ jobs:
 
           {
             echo "push=${push}"
+            case "$GITHUB_EVENT_NAME" in
+              pull_request) version="${GITHUB_SHA::7}" ;;
+              push) version="${GITHUB_REF_NAME}" ;;
+              workflow_dispatch) version="grove-${suffix}" ;;
+            esac
+            echo "version=${version}"
             echo "tags<<GROVE_TAGS"
             printf '%s\n' "${tags[@]}" | sed "s|^|${IMAGE}:|"
             echo "GROVE_TAGS"
@@ -153,6 +159,8 @@ jobs:
           # hf-mirror.com if that is unreachable (and vice versa locally).
           build-args: |
             HF_ENDPOINT=https://huggingface.co
+            GROVE_VERSION=${{ steps.tags.outputs.version }}
+            GROVE_COMMIT=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

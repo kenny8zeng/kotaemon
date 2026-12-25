@@ -107,6 +107,7 @@ class _FakeService(KnowledgeBaseService):
             {
                 "status": "ok",
                 "version": "test",
+                "commit": "abc1234",
                 "checks": {"qdrant": "ok", "falkordb": "ok", "ontology": "ok"},
             },
             200,
@@ -779,6 +780,7 @@ def test_health_reports_each_dependency_separately(client, service):
         {
             "status": "degraded",
             "version": "test",
+            "commit": "abc1234",
             "checks": {
                 "qdrant": "ok",
                 "falkordb": "error",
@@ -795,6 +797,7 @@ def test_health_reports_each_dependency_separately(client, service):
     body = response.json()
     assert validate_payload("HealthStatus", body) == []
     assert body["checks"]["falkordb"] == "error"
+    assert body["commit"] == "abc1234"
 
 
 def test_health_is_503_when_a_required_dependency_is_down(client, service):
@@ -802,6 +805,7 @@ def test_health_is_503_when_a_required_dependency_is_down(client, service):
         {
             "status": "error",
             "version": "test",
+            "commit": "abc1234",
             "checks": {"qdrant": "error", "falkordb": "ok"},
         },
         503,
@@ -860,6 +864,24 @@ def test_health_probes_qdrant_when_the_backend_is_qdrant(monkeypatch):
     assert body["checks"]["qdrant"] == "ok"
     assert probed == ["http://qdrant.test:6333"]
     assert status == 200
+    assert validate_payload("HealthStatus", body) == []
+
+
+def test_health_reports_build_version_and_commit(monkeypatch):
+    _stub_health_side_legs(monkeypatch, lambda settings: "ok")
+    settings = GroveApiSettings(
+        api_key=API_KEY,
+        vector_backend="faiss",
+        graph_host="falkordb.test",
+        service_version="grove-v0.3.10",
+        service_commit="0176029",
+    )
+
+    body, status = KnowledgeBaseService(settings).health()
+
+    assert status == 200
+    assert body["version"] == "grove-v0.3.10"
+    assert body["commit"] == "0176029"
     assert validate_payload("HealthStatus", body) == []
 
 
@@ -1414,6 +1436,92 @@ def test_settings_default_and_read_max_upload_bytes(monkeypatch):
     monkeypatch.setenv("GROVE_MAX_UPLOAD_BYTES", "1048576")
 
     assert GroveApiSettings.from_env().max_upload_bytes == 1048576
+
+
+def test_settings_use_grove_version_and_commit_env(monkeypatch):
+    monkeypatch.setenv("GROVE_VERSION", "grove-v0.3.10")
+    monkeypatch.setenv("GROVE_COMMIT", "0176029abcdef")
+
+    settings = GroveApiSettings.from_env()
+
+    assert settings.service_version == "grove-v0.3.10"
+    assert settings.service_commit == "0176029"
+
+
+def test_settings_ignore_the_old_placeholder_version(monkeypatch):
+    from ktem.api import config as config_module
+
+    monkeypatch.setenv("GROVE_VERSION", "1.0.0")
+    monkeypatch.setenv("GROVE_COMMIT", "0176029")
+    monkeypatch.setattr(
+        config_module, "_detect_version", lambda: "grove-v0.3.9-1-g0176029"
+    )
+
+    settings = GroveApiSettings.from_env()
+
+    assert settings.service_version == "grove-v0.3.9-1-g0176029"
+    assert settings.service_version != "1.0.0"
+
+
+def test_detect_version_prefers_git_describe(monkeypatch):
+    from ktem.api import config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "_git_output",
+        lambda args: "grove-v0.3.9-2-gabc1234-dirty",
+    )
+
+    assert config_module._detect_version() == "grove-v0.3.9-2-gabc1234-dirty"
+
+
+def test_detect_version_falls_back_to_package_metadata(monkeypatch):
+    from importlib import metadata
+
+    from ktem.api import config as config_module
+
+    monkeypatch.setattr(config_module, "_git_output", lambda args: "")
+    monkeypatch.setattr(metadata, "version", lambda name: "0.0.1")
+
+    assert config_module._detect_version() == "0.0.1"
+
+
+def test_detect_version_falls_back_to_dev_without_git_or_metadata(monkeypatch):
+    from importlib import metadata
+
+    from ktem.api import config as config_module
+
+    monkeypatch.setattr(config_module, "_git_output", lambda args: "")
+
+    def missing(name: str) -> str:
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", missing)
+
+    assert config_module._detect_version() == "dev"
+
+
+def test_resolve_version_appends_short_commit_when_detected(monkeypatch):
+    from ktem.api import config as config_module
+
+    monkeypatch.delenv("GROVE_VERSION", raising=False)
+    monkeypatch.setenv("GROVE_COMMIT", "abc1234def")
+    monkeypatch.setattr(config_module, "_detect_version", lambda: "0.0.1")
+
+    assert config_module._resolve_version() == "0.0.1+abc1234"
+
+
+def test_resolve_commit_falls_back_to_git_short_head(monkeypatch):
+    from ktem.api import config as config_module
+
+    monkeypatch.delenv("GROVE_COMMIT", raising=False)
+    monkeypatch.setattr(config_module, "_git_output", lambda args: "fedcba9876543210")
+
+    assert config_module._resolve_commit() == "fedcba9"
+
+
+def test_default_version_is_never_the_old_placeholder():
+    assert GroveApiSettings().service_version != "1.0.0"
 
 
 def test_settings_refuse_to_serve_without_a_token():

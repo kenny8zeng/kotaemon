@@ -224,6 +224,7 @@ def create_app(
             body = {
                 "status": "error",
                 "version": settings.service_version,
+                "commit": settings.service_commit,
                 "checks": {"service": "error"},
             }
             logger.error("health check failed: %s", exc.message)

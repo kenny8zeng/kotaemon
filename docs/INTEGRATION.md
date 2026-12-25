@@ -94,6 +94,7 @@ curl -s -X POST "$GROVE_API_BASE/kbs/2/search" -H "Authorization: Bearer $GROVE_
 - **`ETag` + `If-None-Match`**：没变回 `304`（一次往返、无 body）。条件写：`PATCH` 带 `expected_version`、`PUT ontology` 带 `If-Match`，不符 → `409 kb_version_stale`；重拉后重试一次。
 - **物理坐标不能由 `kb_id` 推导**：`vectors.collection`、`graph.graph_name` 照抄描述对象；向量后端是部署级单选（全站所有 kb 同一个）；`vectors` 可为 `null`。
 - **`graph.schema_version`**：`grove-chunk-1` = 图里只有 `GroveChunk` 节点；`grove-graph-2` = 该库 `graph_retrieval_enabled=true`（旧键 `obie_enabled=true` 仍作为向后兼容别名）且配置了本体，图里额外可能有 `GroveEntity` / `MENTION` / 谓词关系边（`graph.node_label` 与 `node_count` 仍只指 `GroveChunk`）。判断实体图能力看 `schema_version`，不要假定所有库都有。
+- **`/health` 的 `version` / `commit`**：`version` 是部署/镜像版本（镜像构建时烘入的 tag，如 `grove-v0.3.10`；未注入时为检测值 `<包版本>+<commit7>` 或 `dev+<commit7>`，不会是写死的 `1.0.0`），`commit` 是构建所用短 commit（7 位，未知时为空串）。用来核对线上跑的是哪个镜像/提交；契约版本看 `/openapi.json` 的 `info.version`。
 
 ## 7. 异步协议、幂等与冲突
 

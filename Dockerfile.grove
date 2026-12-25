@@ -176,6 +176,22 @@ RUN HF_HUB_CACHE=/app/.cache/huggingface \
 RUN /app/.venv/bin/python /app/scripts/grove_healthcheck.py \
     --skip-external --skip-app --check-embedding
 
+# Build identity reported by `GET /health` and baked into the image metadata.
+# Local builds must pass both args so the running container reports the tag and
+# commit it was built from:
+#   docker build -f Dockerfile.grove \
+#       --build-arg GROVE_VERSION=grove-v0.3.10 \
+#       --build-arg GROVE_COMMIT=$(git rev-parse --short HEAD) \
+#       -t grove:local .
+# They are declared here, after every dependency layer, so changing the version
+# never invalidates the expensive install/model layers above.
+ARG GROVE_VERSION=dev
+ARG GROVE_COMMIT=unknown
+ENV GROVE_VERSION=${GROVE_VERSION} \
+    GROVE_COMMIT=${GROVE_COMMIT}
+LABEL org.opencontainers.image.version="${GROVE_VERSION}" \
+    org.opencontainers.image.revision="${GROVE_COMMIT}"
+
 EXPOSE 7860 8081
 
 # Strict by default: also requires FalkorDB and Qdrant to be reachable.

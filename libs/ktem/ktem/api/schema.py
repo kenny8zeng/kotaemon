@@ -222,6 +222,7 @@ SCHEMAS: dict[str, ObjectSpec] = {
         fields={
             "status": _S.string(enum=("ok", "degraded", "error")),
             "version": _S.string(),
+            "commit": _S.string(),
             "checks": _S.map_of("enum:ok,degraded,error,disabled"),
         },
         required=("status", "version", "checks"),
