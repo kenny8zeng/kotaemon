@@ -13,7 +13,13 @@ jobs:
   unit-test:
     # if: false # temporary disable this job due to legacy interface
     #TODO: enable this job after the new interface is ready
-    if: ${{ !cancelled() }}
+    # Public fork: external fork PRs are skipped; internal PRs and pushes run.
+    if: >-
+      ${{
+      !cancelled() &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+      }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:

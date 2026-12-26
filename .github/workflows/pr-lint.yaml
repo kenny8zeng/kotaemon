@@ -13,6 +13,10 @@ permissions:
 jobs:
   pr-title:
     name: Validate PR title
+    # Public fork: only same-repo PRs (org members) are linted; fork PRs skip.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions: write-all
     steps:

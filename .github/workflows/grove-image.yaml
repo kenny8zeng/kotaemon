@@ -57,6 +57,11 @@ concurrency:
 jobs:
   build:
     name: Build Grove image
+    # Public fork: external PRs must not build on our runners. Only same-repo
+    # PRs (org members) plus push/tag/dispatch (write access) are built.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -175,6 +180,10 @@ jobs:
   verify:
     name: Smoke test Grove image
     needs: build
+    if: >-
+      needs.build.result == 'success' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
