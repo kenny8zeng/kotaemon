@@ -10,7 +10,7 @@ on:
 
 jobs:
   pre-commit:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xxzxx"]') || 'ubuntu-latest' }}
+    runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","xxzxx"]' || '["ubuntu-latest"]') }}
     steps:
       - name: Clone the repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
