@@ -1,11 +1,15 @@
 # Grove image CI: validate the image on PRs, publish it on release tags.
 #
+# Runner routing: this repository is public. Only same-repo (member) PRs,
+# tag pushes and manual runs go to the org self-hosted runner; fork PRs always
+# run on GitHub-hosted ubuntu-latest so untrusted PR code never touches dind.
+#
 # Separate from the upstream build-push-docker.yaml (which builds the upstream
 # Dockerfile lite/full/ollama stages). Grove ships its own Dockerfile.grove with
 # two CPython environments inside — see README.grove.md, section "CI / 镜像发布".
 #
 #   PR          -> build only (never pushed) + smoke the built image
-#   v*/grove-v* -> build, push to ghcr.io/<owner>/kotaemon, smoke the built image
+#   v*/grove-v* -> build, push to ghcr.io/personal-hude/kotaemon, smoke the built image
 #   manual      -> same as a tag run, tag suffix and platforms are inputs
 name: grove-image
 
@@ -57,14 +61,16 @@ concurrency:
 jobs:
   build:
     name: Build Grove image
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xxzxx"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     outputs:
       pushed: ${{ steps.tags.outputs.push }}
       tags: ${{ steps.tags.outputs.tags }}
     steps:
-      # A full Grove image is ~4.5 GB before layer dedup; the runner needs room.
+      # A full Grove image is ~4.5 GB before layer dedup; GitHub-hosted needs
+      # room. The self-hosted runner builds in gh-dind (~420 GB free), so skip it.
       - name: Free Disk Space (Ubuntu)
+        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: true
@@ -135,7 +141,12 @@ jobs:
           image: tonistiigi/binfmt:latest
           platforms: arm64,arm
 
+      # On the self-hosted amd64 path the default dind builder already has the
+      # registry mirror and proxy configured; setup-buildx would create a
+      # separate buildkit container without them. Keep setup-buildx for
+      # GitHub-hosted (GHA cache) and for the opt-in multi-arch path.
       - name: Set up Docker Buildx
+        if: runner.environment == 'github-hosted' || env.PLATFORMS != 'linux/amd64'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to the Container registry
@@ -164,8 +175,10 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
-          cache-to: type=gha,scope=${{ env.CACHE_SCOPE }},mode=max
+          # GHA cache only exists on GitHub-hosted. On self-hosted the dind
+          # volume keeps its local buildkit cache across jobs.
+          cache-from: ${{ runner.environment == 'github-hosted' && format('type=gha,scope={0}', env.CACHE_SCOPE) || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && format('type=gha,scope={0},mode=max', env.CACHE_SCOPE) || '' }}
 
   # The build job cannot hand a 4.5 GB image to another job cheaply (docker save
   # is huge). So this job takes the image the cheap way: a tag run pulls what was
@@ -175,10 +188,11 @@ jobs:
   verify:
     name: Smoke test Grove image
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xxzxx"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Free Disk Space (Ubuntu)
+        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: true
@@ -192,7 +206,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Self-hosted uses dind's default docker driver (see build job).
       - name: Set up Docker Buildx
+        if: runner.environment == 'github-hosted'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Resolve the image under test
@@ -206,9 +222,10 @@ jobs:
             echo "IMAGE=$(head -n 1 <<<"$TAGS")" >>"$GITHUB_ENV"
           else
             # PR builds are not pushed; the same image is rebuilt below from the
-            # GHA cache the build job wrote.
-            echo "IMAGE=grove:pr" >>"$GITHUB_ENV"
+            # build cache the build job wrote.
+            echo "IMAGE=grove:pr-${GITHUB_RUN_ID}" >>"$GITHUB_ENV"
           fi
+          echo "SMOKE_CONTAINER=grove-smoke-${GITHUB_RUN_ID}" >>"$GITHUB_ENV"
 
       - name: Log in to the Container registry
         if: needs.build.outputs.pushed == 'true'
@@ -235,12 +252,14 @@ jobs:
           push: false
           load: true
           tags: ${{ env.IMAGE }}
-          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
+          cache-from: ${{ runner.environment == 'github-hosted' && format('type=gha,scope={0}', env.CACHE_SCOPE) || '' }}
 
       # No --healthcheck: the image HEALTHCHECK is strict by default (it requires
       # FalkorDB/Qdrant) and would flap here. The explicit step below is the judge.
+      # No published port: on self-hosted the daemon is dind, whose ports the
+      # runner cannot reach via 127.0.0.1; the HTTP probe runs inside the container.
       - name: Start the container
-        run: docker run -d --name grove --no-healthcheck -p 17860:7860 "$IMAGE"
+        run: docker run -d --name "$SMOKE_CONTAINER" --no-healthcheck "$IMAGE"
 
       # First boot creates the app sqlite and resolves the tokenizer, so wait up
       # to 6 minutes instead of a fixed sleep. Three consecutive 200s, because a
@@ -252,7 +271,9 @@ jobs:
           status=000
           ok=0
           while (( SECONDS < deadline )); do
-            status=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:17860/ || true)
+            status=$(docker exec "$SMOKE_CONTAINER" /app/.venv/bin/python -c \
+              "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:7860/', timeout=5).status)" \
+              2>/dev/null || echo 000)
             if [[ "$status" == "200" ]]; then
               ok=$(( ok + 1 ))
               if (( ok >= 3 )); then
@@ -270,15 +291,19 @@ jobs:
       # --skip-external: no FalkorDB/Qdrant inside CI; still checks sidecar
       # import and the app root, i.e. both CPython environments work.
       - name: Healthcheck in the container
-        run: docker exec grove /app/.venv/bin/python scripts/grove_healthcheck.py --skip-external
+        run: docker exec "$SMOKE_CONTAINER" /app/.venv/bin/python scripts/grove_healthcheck.py --skip-external
 
       - name: Import semantica from the sidecar venv
         run: |
-          docker exec grove /app/.venv/bin/python -c \
+          docker exec "$SMOKE_CONTAINER" /app/.venv/bin/python -c \
             "import sys; sys.path.insert(0,'/app/.semantica-venv/lib/python3.12/site-packages'); import semantica; print(semantica.__version__)"
 
       - name: Dump container logs
         if: failure()
         run: |
           docker ps -a
-          docker logs grove || true
+          docker logs "${SMOKE_CONTAINER:-grove-smoke-missing}" || true
+
+      - name: Remove the smoke container
+        if: always()
+        run: docker rm -f "${SMOKE_CONTAINER:-}" || true

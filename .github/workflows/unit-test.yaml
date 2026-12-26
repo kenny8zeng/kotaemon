@@ -1,5 +1,7 @@
 name: unit-test
 
+# Public repo: internal PRs (head in this repo), pushes and manual runs use the
+# org self-hosted runner; fork/external PRs stay on GitHub-hosted ubuntu-latest.
 on:
   pull_request:
     branches: [main]
@@ -14,7 +16,7 @@ jobs:
     # if: false # temporary disable this job due to legacy interface
     #TODO: enable this job after the new interface is ready
     if: ${{ !cancelled() }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xxzxx"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -23,8 +25,7 @@ jobs:
       matrix:
         python-version: ["3.12"]
         include:
-          - os: ubuntu-latest
-            shell: bash
+          - shell: bash
             ACTIVATE_ENV: ". env/bin/activate"
             GITHUB_OUTPUT: "$GITHUB_OUTPUT"
           # - os: windows-latest
