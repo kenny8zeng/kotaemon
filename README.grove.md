@@ -212,12 +212,9 @@ docker run -d --name grove-ui -p 7860:7860 --env-file grove.env \
 ### 发布与 CI
 
 `.github/workflows/grove-image.yaml`：PR 时构建验证不推送；打 `v*` / `grove-v*` tag 时
-推 `ghcr.io/personal-hude/kotaemon:grove-<tag>` 并拉回验证（起容器 → HTTP 200 → 容器内健康检查 →
+推 `ghcr.io/<owner>/kotaemon:grove-<tag>` 并拉回验证（起容器 → HTTP 200 → 容器内健康检查 →
 `import semantica`）。workflow 会把本次 tag 作为 `GROVE_VERSION`、`GITHUB_SHA` 作为 `GROVE_COMMIT`
 传进构建，因此 `/health.version` 能直接看出镜像版本。
-
-构建跑在组织自托管 runner 上；为保护 self-hosted runner，仅本仓库分支的 PR（组织成员可触发）
-与 push/tag/manual 事件走自托管，**fork/外部 PR 走 GitHub-hosted `ubuntu-latest`**。
 
 ```bash
 git tag grove-v0.3.2 && git push origin grove-v0.3.2
